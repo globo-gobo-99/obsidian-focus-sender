@@ -48,8 +48,11 @@ class EchoBottleView extends ItemView {
     super(leaf);
     this.plugin = plugin;
     this.iframeEl = null;
-    this.audioEl = null;
+    this.audioCtx = null;
+    this._currentSourceNode = null;
+    this._lastAudioUrl = null;
     this.audioBtnEl = null;
+    this.replayBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
     this.audioEnabled = false;
@@ -125,6 +128,11 @@ class EchoBottleView extends ItemView {
     this.audioBtnEl.style.color = this.audioEnabled ? "#a3ff47" : "#e2e8f0";
   }
 
+  updateReplayButtonUI() {
+    if (!this.replayBtnEl) return;
+    this.replayBtnEl.style.opacity = this._lastAudioUrl ? "1" : "0.45";
+  }
+
   async postAudioLease({ claim = false, playing = false, muted = false } = {}) {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return;
@@ -148,35 +156,63 @@ class EchoBottleView extends ItemView {
     }
   }
 
-  unlockAudioElement() {
-    if (!this.audioEl) return;
-    try {
-      // Silent 1-frame WAV data URI unlocks WKWebView audio synchronously inside user gesture
-      this.audioEl.src =
-        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-      const p = this.audioEl.play();
-      if (p && typeof p.then === "function") {
-        p.then(() => {
-          this.audioEl.pause();
-          this.audioEl.currentTime = 0;
-        }).catch(() => {});
+  ensureAudioContextSync() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!this.audioCtx || this.audioCtx.state === "closed") {
+      this.audioCtx = new Ctx();
+    }
+    if (this.audioCtx.state === "suspended") {
+      try {
+        this.audioCtx.resume();
+      } catch (_) {
+        // ignore sync resume errors
       }
+    }
+    return this.audioCtx;
+  }
+
+  playUnlockChime() {
+    const ctx = this.ensureAudioContextSync();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+      const playTone = (freq, startAt, dur) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, startAt);
+        gain.gain.setValueAtTime(0.0001, startAt);
+        gain.gain.linearRampToValueAtTime(0.12, startAt + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + dur + 0.01);
+      };
+      playTone(523.25, now, 0.07);
+      playTone(659.25, now + 0.075, 0.07);
     } catch (_) {
-      // ignore unlock errors
+      // ignore chime errors
     }
   }
 
   stopAndClearAudio() {
     this.audioQueue.length = 0;
     this.audioPlaying = false;
-    if (this.audioEl) {
+    if (this._currentSourceNode) {
       try {
-        this.audioEl.pause();
-        this.audioEl.removeAttribute("src");
-        this.audioEl.load();
+        this._currentSourceNode.onended = null;
+        this._currentSourceNode.stop();
       } catch (_) {
-        // ignore audio reset errors
+        // ignore stop errors
       }
+      try {
+        this._currentSourceNode.disconnect();
+      } catch (_) {
+        // ignore disconnect errors
+      }
+      this._currentSourceNode = null;
     }
   }
 
@@ -184,23 +220,46 @@ class EchoBottleView extends ItemView {
     this.audioEnabled = !this.audioEnabled;
     this.updateAudioButtonUI();
     if (this.audioEnabled) {
-      this.unlockAudioElement();
+      // Synchronously unlock WebAudio + play audible confirmation chime inside click gesture
+      this.ensureAudioContextSync();
+      this.playUnlockChime();
       await this.postAudioLease({ claim: true, playing: false, muted: false });
       this.reconnectBottleStream();
-      this.setReplyStatus(this._lastReplyText || "🔊 Foreground audio armed.", false);
+      this.setReplyStatus(this._lastReplyText || "🔊 WebAudio armed (chime OK).", false);
     } else {
       this.stopAndClearAudio();
       await this.postAudioLease({ claim: false, playing: false, muted: true });
     }
   }
 
+  async replayLastAudio() {
+    if (!this._lastAudioUrl) {
+      new Notice("Echo Bottle: no audio clip to replay yet");
+      return;
+    }
+    this.ensureAudioContextSync();
+    if (!this.audioEnabled) {
+      this.audioEnabled = true;
+      this.updateAudioButtonUI();
+      await this.postAudioLease({ claim: true, playing: false, muted: false });
+    }
+    const url = this._lastAudioUrl;
+    this.stopAndClearAudio();
+    this._seenAudioUrls.delete(url);
+    this.audioQueue.push(url);
+    this.playNextAudio();
+  }
+
   enqueueAudioUrl(relOrAbsUrl) {
-    if (!this.audioEnabled || !relOrAbsUrl || typeof relOrAbsUrl !== "string") return;
+    if (!relOrAbsUrl || typeof relOrAbsUrl !== "string") return;
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return;
     const fullUrl = /^https?:\/\//i.test(relOrAbsUrl)
       ? relOrAbsUrl
       : `${base}${relOrAbsUrl.startsWith("/") ? "" : "/"}${relOrAbsUrl}`;
+    this._lastAudioUrl = fullUrl;
+    this.updateReplayButtonUI();
+    if (!this.audioEnabled) return;
     if (this._seenAudioUrls.has(fullUrl)) return;
     this._seenAudioUrls.add(fullUrl);
     if (this._seenAudioUrls.size > 40) {
@@ -213,8 +272,8 @@ class EchoBottleView extends ItemView {
     }
   }
 
-  playNextAudio() {
-    if (!this.audioEnabled || !this.audioEl) {
+  async playNextAudio() {
+    if (!this.audioEnabled) {
       this.audioPlaying = false;
       return;
     }
@@ -225,19 +284,53 @@ class EchoBottleView extends ItemView {
       return;
     }
     this.audioPlaying = true;
+    this._lastAudioUrl = nextUrl;
+    this.updateReplayButtonUI();
     this.postAudioLease({ claim: true, playing: true, muted: false });
+
     try {
-      this.audioEl.src = nextUrl;
-      const p = this.audioEl.play();
-      if (p && typeof p.catch === "function") {
-        p.catch(() => {
-          this.audioPlaying = false;
-          this.playNextAudio();
-        });
+      const ctx = this.ensureAudioContextSync();
+      if (!ctx) throw new Error("AudioContext unavailable");
+      if (ctx.state === "suspended") {
+        await ctx.resume();
       }
-    } catch (_) {
+      const fetchOpts = {};
+      const token = (this.plugin.settings.bearerToken || "").trim();
+      if (token) {
+        fetchOpts.headers = { Authorization: `Bearer ${token}` };
+      }
+      const resp = await fetch(nextUrl, fetchOpts);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const arrBuf = await resp.arrayBuffer();
+      const audioBuf = await ctx.decodeAudioData(arrBuf.slice(0));
+      if (!this.audioEnabled) {
+        this.audioPlaying = false;
+        return;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      this._currentSourceNode = src;
+      src.onended = () => {
+        if (this._currentSourceNode === src) {
+          this._currentSourceNode = null;
+        }
+        this.audioPlaying = false;
+        this.playNextAudio();
+      };
+      src.start(0);
+    } catch (err) {
+      this._currentSourceNode = null;
       this.audioPlaying = false;
-      this.playNextAudio();
+      const detail = err && err.message ? err.message : String(err);
+      this.setReplyStatus(`⚠️ Audio err: ${detail}`, true);
+      if (this.audioQueue.length > 0 && this.audioEnabled) {
+        this.playNextAudio();
+      } else {
+        this.postAudioLease({ claim: true, playing: false, muted: false });
+      }
     }
   }
 
@@ -306,7 +399,7 @@ class EchoBottleView extends ItemView {
         this._lastReplyText = text;
         this.setReplyStatus(text, false);
       }
-      if (this.audioEnabled && msg.audio_url && !msg.muted) {
+      if (msg.audio_url && !msg.muted) {
         this.enqueueAudioUrl(msg.audio_url);
       }
       return;
@@ -317,8 +410,12 @@ class EchoBottleView extends ItemView {
         this._lastReplyText = text;
         this.setReplyStatus(text, false);
       }
-      if (this.audioEnabled && msg.audio_url) {
-        this._seenAudioUrls.delete(msg.audio_url);
+      if (msg.audio_url) {
+        const base = this.plugin.getNormalizedBaseUrl();
+        const fullUrl = /^https?:\/\//i.test(msg.audio_url)
+          ? msg.audio_url
+          : `${base}${msg.audio_url.startsWith("/") ? "" : "/"}${msg.audio_url}`;
+        this._seenAudioUrls.delete(fullUrl);
         this.enqueueAudioUrl(msg.audio_url);
       }
       return;
@@ -335,11 +432,11 @@ class EchoBottleView extends ItemView {
       }
       return;
     }
-    if (type === "playback_control" && msg.action === "toggle_pause" && this.audioEl) {
-      if (!this.audioEl.paused) {
-        this.audioEl.pause();
-      } else if (this.audioEnabled && this.audioEl.src) {
-        this.audioEl.play().catch(() => {});
+    if (type === "playback_control" && msg.action === "toggle_pause" && this.audioCtx) {
+      if (this.audioCtx.state === "running") {
+        this.audioCtx.suspend().catch(() => {});
+      } else if (this.audioEnabled && this.audioCtx.state === "suspended") {
+        this.audioCtx.resume().catch(() => {});
       }
     }
   }
@@ -420,13 +517,6 @@ class EchoBottleView extends ItemView {
     container.style.overflow = "hidden";
     container.style.background = "#0b1016";
 
-    // Hidden foreground <audio> element for iPadOS/Desktop WKWebView sequential playback
-    const audio = container.createEl("audio", { attr: { preload: "auto", playsinline: "true" } });
-    audio.style.display = "none";
-    audio.addEventListener("ended", () => this.playNextAudio());
-    audio.addEventListener("error", () => this.playNextAudio());
-    this.audioEl = audio;
-
     // 1. Top Toolbar (28px)
     const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
     toolbar.style.height = "28px";
@@ -471,10 +561,15 @@ class EchoBottleView extends ItemView {
       return btn;
     };
 
-    this.audioBtnEl = makePill("🔇 Audio", "Toggle foreground Echo voice playback in Obsidian", () => {
+    this.audioBtnEl = makePill("🔇 Audio", "Toggle foreground Echo WebAudio playback", () => {
       this.toggleAudio();
     });
     this.updateAudioButtonUI();
+
+    this.replayBtnEl = makePill("▶", "Replay last Echo audio clip", () => {
+      this.replayLastAudio();
+    });
+    this.updateReplayButtonUI();
 
     makePill("📍 Sync", "Push active note & selection to Echo", async () => {
       this.plugin.pushContextToBottle(null);
@@ -656,10 +751,20 @@ class EchoBottleView extends ItemView {
       this.audioEnabled = false;
       this.stopAndClearAudio();
       this.postAudioLease({ claim: false, playing: false, muted: true });
+    } else {
+      this.stopAndClearAudio();
+    }
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close();
+      } catch (_) {
+        // ignore close errors
+      }
+      this.audioCtx = null;
     }
     this.iframeEl = null;
-    this.audioEl = null;
     this.audioBtnEl = null;
+    this.replayBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
   }
