@@ -23,7 +23,9 @@ const DEFAULT_SETTINGS = {
   receiveNavigationEnabled: true,
   autoJumpEnabled: false,
   bottleStyle: "hd",
+  bottleViewMode: "crt",
   bottleAudio: false,
+  autoPeekAccessory: false,
 };
 
 function createSilentWavUrl() {
@@ -77,7 +79,13 @@ class EchoBottleView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
+    this.stageHostEl = null;
     this.iframeEl = null;
+    this.accessoryDrawerEl = null;
+    this.accessoryIframeEl = null;
+    this.accessoryOpen = false;
+    this._accessoryPinned = false;
+    this._accessoryAutoCollapseTimer = null;
     this.audioCtx = null;
     this.fallbackAudioEl = null;
     this._silentKeepAliveEl = null;
@@ -86,7 +94,8 @@ class EchoBottleView extends ItemView {
     this._lastAudioUrl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
-    this.styleBtnEl = null;
+    this.viewModeBtnEl = null;
+    this.accessoryBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
     this.audioEnabled = false;
@@ -113,42 +122,220 @@ class EchoBottleView extends ItemView {
     return "sparkles";
   }
 
+  getViewMode() {
+    return this.plugin && this.plugin.settings && this.plugin.settings.bottleViewMode === "art"
+      ? "art"
+      : "crt";
+  }
+
   buildIframeUrl() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
-    const styleParam = this.plugin.settings.bottleStyle === "braille" ? "&style=braille" : "";
-    return `${base}/jar?embed=1&bottle_side=right&mute=1${styleParam}`;
+    if (this.getViewMode() === "art") {
+      return `${base}/jar?embed=1&bottle_side=right&mute=1&style=art`;
+    }
+    const tok = (this.plugin.settings.bearerToken || "").trim();
+    const tokPart = tok ? `&token=${encodeURIComponent(tok)}` : "";
+    return `${base}/term?embed=1&target=gremlin${tokPart}`;
   }
 
-  updateStyleButtonUI() {
-    if (!this.styleBtnEl) return;
-    const isBraille = this.plugin.settings.bottleStyle === "braille";
-    this.styleBtnEl.style.borderColor = isBraille
+  buildAccessoryIframeUrl() {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return "";
+    const tok = (this.plugin.settings.bearerToken || "").trim();
+    const tokPart = tok ? `&token=${encodeURIComponent(tok)}` : "";
+    return `${base}/term?embed=1&target=accessory${tokPart}`;
+  }
+
+  updateViewModeButtonUI() {
+    if (!this.viewModeBtnEl) return;
+    const isArt = this.getViewMode() === "art";
+    this.viewModeBtnEl.textContent = isArt ? ">_" : "🎨";
+    this.viewModeBtnEl.style.borderColor = isArt
       ? "rgba(92, 225, 230, 0.65)"
       : "rgba(255, 255, 255, 0.16)";
-    this.styleBtnEl.style.background = isBraille
+    this.viewModeBtnEl.style.background = isArt
       ? "rgba(92, 225, 230, 0.18)"
       : "rgba(255, 255, 255, 0.06)";
-    this.styleBtnEl.style.color = isBraille ? "#5ce1e6" : "#e2e8f0";
-    this.styleBtnEl.title = isBraille
-      ? "Braille Phosphor CRT active (tap for HD)"
-      : "Switch Echo Bottle to Braille Phosphor CRT";
+    this.viewModeBtnEl.style.color = isArt ? "#5ce1e6" : "#e2e8f0";
+    this.viewModeBtnEl.title = isArt
+      ? "HD Art active (tap for Fitted CRT)"
+      : "Fitted CRT active (tap for HD Art)";
   }
 
-  async toggleBottleStyle() {
-    const next = this.plugin.settings.bottleStyle === "braille" ? "hd" : "braille";
-    this.plugin.settings.bottleStyle = next;
+  updateAccessoryButtonUI() {
+    if (!this.accessoryBtnEl) return;
+    this.accessoryBtnEl.textContent = "⊞";
+    this.accessoryBtnEl.style.borderColor = this.accessoryOpen
+      ? "rgba(92, 225, 230, 0.65)"
+      : "rgba(255, 255, 255, 0.16)";
+    this.accessoryBtnEl.style.background = this.accessoryOpen
+      ? "rgba(92, 225, 230, 0.18)"
+      : "rgba(255, 255, 255, 0.06)";
+    this.accessoryBtnEl.style.color = this.accessoryOpen ? "#5ce1e6" : "#cbd5e1";
+    this.accessoryBtnEl.title = this.accessoryOpen
+      ? "Hide <accessory> panel"
+      : "Show <accessory> panel";
+  }
+
+  unmountMainIframe() {
+    if (this.iframeEl) {
+      try {
+        this.iframeEl.src = "about:blank";
+      } catch (_) {
+        // ignore unload errors
+      }
+      this.iframeEl.remove();
+      this.iframeEl = null;
+    }
+  }
+
+  mountMainIframe() {
+    if (!this.stageHostEl) return;
+    this.unmountMainIframe();
+    this.stageHostEl.empty();
+
+    const iframeUrl = this.buildIframeUrl();
+    if (!iframeUrl) {
+      const empty = this.stageHostEl.createDiv({
+        text: "Set Endpoint URL in Echo Focus Sender settings, then run Echo: Reload Echo Bottle.",
+      });
+      empty.style.padding = "16px";
+      empty.style.fontSize = "12px";
+      empty.style.color = "#94a3b8";
+      empty.style.flex = "1";
+      return;
+    }
+
+    const isArt = this.getViewMode() === "art";
+    const iframe = this.stageHostEl.createEl("iframe", {
+      attr: {
+        src: iframeUrl,
+        allow: isArt ? "autoplay" : "clipboard-read; clipboard-write",
+      },
+    });
+    iframe.style.border = "none";
+    iframe.style.width = "100%";
+    iframe.style.flex = "1";
+    iframe.style.minHeight = "0";
+    iframe.style.background = isArt ? "#0b1016" : "#050a0c";
+    iframe.style.display = "block";
+    if (isArt) {
+      iframe.addEventListener("load", () => {
+        this.plugin.pushContextToBottle(null);
+      });
+    }
+    this.iframeEl = iframe;
+  }
+
+  async toggleViewMode() {
+    const next = this.getViewMode() === "art" ? "crt" : "art";
+    this.plugin.settings.bottleViewMode = next;
     await this.plugin.saveSettings();
-    this.updateStyleButtonUI();
-    this.postContext({ type: "set_style", style: next });
+    this.updateViewModeButtonUI();
+    this.mountMainIframe();
+  }
+
+  clearAccessoryAutoCollapseTimer() {
+    if (this._accessoryAutoCollapseTimer !== null) {
+      window.clearTimeout(this._accessoryAutoCollapseTimer);
+      this._accessoryAutoCollapseTimer = null;
+    }
+  }
+
+  unmountAccessoryIframe() {
+    if (this.accessoryIframeEl) {
+      try {
+        this.accessoryIframeEl.src = "about:blank";
+      } catch (_) {
+        // ignore unload errors
+      }
+      this.accessoryIframeEl.remove();
+      this.accessoryIframeEl = null;
+    }
+  }
+
+  setAccessoryOpen(open, { pinned = null } = {}) {
+    if (pinned !== null) {
+      this._accessoryPinned = Boolean(pinned);
+    }
+    if (!this.accessoryDrawerEl) {
+      this.accessoryOpen = Boolean(open);
+      this.updateAccessoryButtonUI();
+      return;
+    }
+    if (open) {
+      const url = this.buildAccessoryIframeUrl();
+      if (!url) {
+        new Notice("Echo Bottle: configure Endpoint URL in settings");
+        return;
+      }
+      this.accessoryOpen = true;
+      this.accessoryDrawerEl.style.display = "flex";
+      this.accessoryDrawerEl.style.height = "155px";
+      if (!this.accessoryIframeEl) {
+        this.accessoryDrawerEl.empty();
+        const iframe = this.accessoryDrawerEl.createEl("iframe", {
+          attr: {
+            src: url,
+            allow: "clipboard-read; clipboard-write",
+          },
+        });
+        iframe.style.border = "none";
+        iframe.style.width = "100%";
+        iframe.style.height = "100%";
+        iframe.style.flex = "1";
+        iframe.style.display = "block";
+        iframe.style.background = "#050a0c";
+        this.accessoryIframeEl = iframe;
+      }
+    } else {
+      this.clearAccessoryAutoCollapseTimer();
+      this.accessoryOpen = false;
+      this._accessoryPinned = false;
+      this.unmountAccessoryIframe();
+      this.accessoryDrawerEl.empty();
+      this.accessoryDrawerEl.style.display = "none";
+      this.accessoryDrawerEl.style.height = "0";
+    }
+    this.updateAccessoryButtonUI();
+  }
+
+  toggleAccessoryPanel() {
+    if (this.accessoryOpen) {
+      this.setAccessoryOpen(false, { pinned: false });
+    } else {
+      this.clearAccessoryAutoCollapseTimer();
+      this.setAccessoryOpen(true, { pinned: true });
+    }
+  }
+
+  peekAccessory(ttlMs = 12000) {
+    if (!this.plugin || !this.plugin.settings || !this.plugin.settings.autoPeekAccessory) {
+      return;
+    }
+    if (this._accessoryPinned) {
+      return;
+    }
+    this.setAccessoryOpen(true);
+    this.clearAccessoryAutoCollapseTimer();
+    this._accessoryAutoCollapseTimer = window.setTimeout(() => {
+      this._accessoryAutoCollapseTimer = null;
+      if (!this._accessoryPinned) {
+        this.setAccessoryOpen(false, { pinned: false });
+      }
+    }, ttlMs);
   }
 
   reloadIframe() {
-    if (!this.iframeEl) return;
-    const url = this.buildIframeUrl();
-    if (!url) return;
-    const sep = url.includes("?") ? "&" : "?";
-    this.iframeEl.src = `${url}${sep}_r=${Date.now()}`;
+    this.mountMainIframe();
+    if (this.accessoryOpen && this.accessoryIframeEl) {
+      const accUrl = this.buildAccessoryIframeUrl();
+      if (accUrl) {
+        const sep = accUrl.includes("?") ? "&" : "?";
+        this.accessoryIframeEl.src = `${accUrl}${sep}_r=${Date.now()}`;
+      }
+    }
     this.reconnectBottleStream();
   }
 
@@ -614,7 +801,7 @@ class EchoBottleView extends ItemView {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return;
 
-    const url = `${base}/v1/events?topics=voice,stage`;
+    const url = `${base}/v1/events?topics=voice,stage,inbound_msg`;
     try {
       const es = new EventSource(url);
       this._streamSource = es;
@@ -643,6 +830,13 @@ class EchoBottleView extends ItemView {
 
   handleBottleEvent(msg) {
     const type = msg.type;
+    if (type === "inbound_msg") {
+      if (this.plugin && this.plugin.settings && this.plugin.settings.autoPeekAccessory) {
+        const ttlS = typeof msg.ttl_s === "number" && msg.ttl_s > 0 ? msg.ttl_s : 12;
+        this.peekAccessory(Math.round(ttlS * 1000));
+      }
+      return;
+    }
     if (type === "state") {
       if (msg.state === "thinking") {
         const thought = msg.thought ? `💭 ${msg.thought}` : "💭 Thinking…";
@@ -724,6 +918,9 @@ class EchoBottleView extends ItemView {
     }
 
     this.setReplyStatus("Sent ✓ — waiting for Echo…", true);
+    if (this.plugin && this.plugin.settings && this.plugin.settings.autoPeekAccessory) {
+      this.peekAccessory(12000);
+    }
     try {
       await requestUrl({
         url: `${base}/api/send`,
@@ -849,50 +1046,29 @@ class EchoBottleView extends ItemView {
     });
     this.updateAudioButtonUI();
 
-    // 2) Braille / Art toggle (⣿)
-    this.styleBtnEl = makeIconBtn("⣿", "Toggle Braille Phosphor CRT mode", () => {
-      this.toggleBottleStyle();
+    // 2) View toggle (🎨 / >_) — 1-tap swap between Fitted CRT (default) and HD Art
+    this.viewModeBtnEl = makeIconBtn("🎨", "Toggle Fitted CRT / HD Art view", () => {
+      this.toggleViewMode();
     });
-    this.updateStyleButtonUI();
+    this.updateViewModeButtonUI();
 
-    // 3) Terminal swap (>_)
-    makeIconBtn(">_", "Open Echo Terminal (libghostty PTY)", () => {
-      this.plugin.activateTerminalView();
+    // 3) Collapsible <accessory> panel toggle (⊞)
+    this.accessoryBtnEl = makeIconBtn("⊞", "Toggle <accessory> panel", () => {
+      this.toggleAccessoryPanel();
     });
+    this.updateAccessoryButtonUI();
 
-    // 2. Full-bleed Echo Bottle Stage iframe
-    const iframeUrl = this.buildIframeUrl();
-    if (!iframeUrl) {
-      const empty = container.createDiv({
-        text: "Set Endpoint URL in Echo Focus Sender settings, then run Echo: Reload Echo Bottle.",
-      });
-      empty.style.padding = "16px";
-      empty.style.fontSize = "12px";
-      empty.style.color = "#94a3b8";
-      empty.style.flex = "1";
-      this.iframeEl = null;
-    } else {
-      const iframe = container.createEl("iframe", {
-        attr: {
-          src: iframeUrl,
-          allow: "autoplay",
-        },
-      });
-      iframe.style.border = "none";
-      iframe.style.width = "100%";
-      iframe.style.flex = "1";
-      iframe.style.minHeight = "140px";
-      iframe.style.background = "#0b1016";
-      iframe.style.display = "block";
-      iframe.addEventListener("load", () => {
-        this.postContext({
-          type: "set_style",
-          style: this.plugin.settings.bottleStyle === "braille" ? "braille" : "hd",
-        });
-        this.plugin.pushContextToBottle(null);
-      });
-      this.iframeEl = iframe;
-    }
+    // 2. Full-bleed Unified Echo Stage host (flex: 1; min-height: 0 so accessory drawer resizes smoothly)
+    const stageHost = container.createDiv({ cls: "echo-bottle-stage-host" });
+    stageHost.style.flex = "1";
+    stageHost.style.minHeight = "0";
+    stageHost.style.width = "100%";
+    stageHost.style.display = "flex";
+    stageHost.style.flexDirection = "column";
+    stageHost.style.overflow = "hidden";
+    stageHost.style.background = "#050a0c";
+    this.stageHostEl = stageHost;
+    this.mountMainIframe();
 
     // 3. Live Reply Strip (hidden until Echo thinks or replies — zero idle nag)
     const replyStrip = container.createDiv({
@@ -929,7 +1105,21 @@ class EchoBottleView extends ItemView {
     };
     window.addEventListener("message", this._onWindowMessage);
 
-    // 4. Slim Inline Mini-Composer docked flush at bottom (no 56px gap over Obsidian footer)
+    // 4. Collapsible <accessory> Drawer (collapsed by default; iframe unmounted when closed)
+    const accessoryDrawer = container.createDiv({ cls: "echo-bottle-accessory-drawer" });
+    accessoryDrawer.style.display = "none";
+    accessoryDrawer.style.height = "0";
+    accessoryDrawer.style.flexShrink = "0";
+    accessoryDrawer.style.flexDirection = "column";
+    accessoryDrawer.style.width = "100%";
+    accessoryDrawer.style.borderTop = "1px solid #1f2b33";
+    accessoryDrawer.style.background = "#050a0c";
+    accessoryDrawer.style.overflow = "hidden";
+    this.accessoryDrawerEl = accessoryDrawer;
+    this.accessoryOpen = false;
+    this._accessoryPinned = false;
+
+    // 5. Slim Inline Mini-Composer docked flush at bottom (no 56px gap over Obsidian footer)
     const composer = container.createDiv({ cls: "echo-bottle-composer" });
     composer.style.display = "flex";
     composer.style.alignItems = "center";
@@ -1020,11 +1210,18 @@ class EchoBottleView extends ItemView {
       }
       this.audioCtx = null;
     }
-    this.iframeEl = null;
+    this.clearAccessoryAutoCollapseTimer();
+    this.unmountAccessoryIframe();
+    this.unmountMainIframe();
+    this.stageHostEl = null;
+    this.accessoryDrawerEl = null;
+    this.accessoryOpen = false;
+    this._accessoryPinned = false;
     this.fallbackAudioEl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
-    this.styleBtnEl = null;
+    this.viewModeBtnEl = null;
+    this.accessoryBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
   }
@@ -1250,6 +1447,14 @@ class EchoFocusSenderPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "echo-toggle-accessory",
+      name: "Echo: Toggle Accessory Panel",
+      callback: async () => {
+        await this.toggleAccessoryPanel();
+      },
+    });
+
     this.addSettingTab(new EchoFocusSettingTab(this.app, this));
     this.reconnectNavigationStream();
   }
@@ -1354,6 +1559,23 @@ class EchoFocusSenderPlugin extends Plugin {
       if (leaf && leaf.view && typeof leaf.view.reloadIframe === "function") {
         leaf.view.reloadIframe();
       }
+    }
+  }
+
+  async toggleAccessoryPanel() {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE)[0] || null;
+    if (!leaf) {
+      await this.activateBottleView();
+      leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE)[0] || null;
+      if (leaf && leaf.view && typeof leaf.view.setAccessoryOpen === "function") {
+        leaf.view.setAccessoryOpen(true, { pinned: true });
+      }
+      return;
+    }
+    workspace.revealLeaf(leaf);
+    if (leaf.view && typeof leaf.view.toggleAccessoryPanel === "function") {
+      leaf.view.toggleAccessoryPanel();
     }
   }
 
@@ -1848,6 +2070,16 @@ class EchoFocusSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoJumpEnabled).onChange(async (value) => {
           this.plugin.settings.autoJumpEnabled = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-peek accessory on inbound message (12s)")
+      .setDesc("Automatically open the <accessory> panel for 12s on inbound messages (unless manually pinned)")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.autoPeekAccessory)).onChange(async (value) => {
+          this.plugin.settings.autoPeekAccessory = value;
           await this.plugin.saveSettings();
         })
       );
