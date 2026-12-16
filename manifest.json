@@ -1,7 +1,7 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minAppVersion": "1.5.0",
   "description": "Pure-CRT Echo Bottle for Obsidian: libghostty terminal stage, single-row unified target switcher, remembered <accessory> drawer, and single-speaker audio lease.",
   "author": "Echo & Johnny Cache",

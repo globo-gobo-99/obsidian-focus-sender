@@ -153,10 +153,10 @@ class EchoBottleView extends ItemView {
     );
   }
 
-  buildAccessoryIframeUrl() {
+  buildAccessoryIframeUrl(overrideTarget = null) {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
-    const target = this.getAccessoryTarget();
+    const target = overrideTarget ? normalizeAccessoryTarget(overrideTarget) : this.getAccessoryTarget();
     const tok = (this.plugin.settings.bearerToken || "").trim();
     const tokPart = tok ? `&token=${encodeURIComponent(tok)}` : "";
     return `${base}/term?embed=1&target=${encodeURIComponent(target)}${tokPart}`;
@@ -166,12 +166,13 @@ class EchoBottleView extends ItemView {
     if (!this.accessoryBtnEl) return;
     this.accessoryBtnEl.textContent = "⊞";
     this.accessoryBtnEl.style.borderColor = this.accessoryOpen
-      ? "rgba(92, 225, 230, 0.65)"
-      : "rgba(255, 255, 255, 0.16)";
+      ? "rgba(92, 225, 230, 0.72)"
+      : "rgba(92, 225, 230, 0.35)";
     this.accessoryBtnEl.style.background = this.accessoryOpen
-      ? "rgba(92, 225, 230, 0.18)"
-      : "rgba(255, 255, 255, 0.06)";
-    this.accessoryBtnEl.style.color = this.accessoryOpen ? "#5ce1e6" : "#cbd5e1";
+      ? "rgba(92, 225, 230, 0.22)"
+      : "rgba(9, 18, 22, 0.86)";
+    this.accessoryBtnEl.style.color = this.accessoryOpen ? "#5ce1e6" : "#8be9ed";
+    this.accessoryBtnEl.style.opacity = this.accessoryOpen ? "0.95" : "0.55";
     this.accessoryBtnEl.title = this.accessoryOpen
       ? "Hide <accessory> panel"
       : "Show <accessory> panel";
@@ -303,6 +304,25 @@ class EchoBottleView extends ItemView {
       this.setAccessoryOpen(false, { pinned: false });
     } else {
       this.clearAccessoryAutoCollapseTimer();
+      this.setAccessoryOpen(true, { pinned: true });
+    }
+  }
+
+  openAccessoryTarget(target) {
+    const normalized = normalizeAccessoryTarget(target);
+    const url = this.buildAccessoryIframeUrl(normalized);
+    if (!url) {
+      new Notice("Echo Bottle: configure Endpoint URL in settings");
+      return;
+    }
+    this.clearAccessoryAutoCollapseTimer();
+    if (this.accessoryOpen && this.accessoryIframeEl) {
+      this._accessoryPinned = true;
+      if (this.accessoryIframeEl.src !== url) {
+        this.accessoryIframeEl.src = url;
+      }
+      this.updateAccessoryButtonUI();
+    } else {
       this.setAccessoryOpen(true, { pinned: true });
     }
   }
@@ -1119,20 +1139,24 @@ class EchoBottleView extends ItemView {
     });
     this.replayBtnEl.style.display = "none";
 
-    // 1) Audio toggle (🔊 / 🔇)
+    // 1) Audio toggle (🔊 / 🔇) — top bar holds ONLY audio (+ auto-shown ⏸ while speaking)
     this.audioBtnEl = makeIconBtn("🔇", "Toggle foreground Echo WebAudio playback", () => {
       this.toggleAudio();
     });
     this.updateAudioButtonUI();
 
-    // 2) Collapsible <accessory> panel toggle (⊞)
-    this.accessoryBtnEl = makeIconBtn("⊞", "Toggle <accessory> panel", () => {
-      this.toggleAccessoryPanel();
-    });
-    this.updateAccessoryButtonUI();
-
     // 2. Full-bleed Unified Echo Stage host (flex: 1; min-height: 0 so accessory drawer resizes smoothly)
-    const stageHost = container.createDiv({ cls: "echo-bottle-stage-host" });
+    const stageWrap = container.createDiv({ cls: "echo-bottle-stage-wrap" });
+    stageWrap.style.position = "relative";
+    stageWrap.style.flex = "1";
+    stageWrap.style.minHeight = "0";
+    stageWrap.style.width = "100%";
+    stageWrap.style.display = "flex";
+    stageWrap.style.flexDirection = "column";
+    stageWrap.style.overflow = "hidden";
+    stageWrap.style.background = "#050a0c";
+
+    const stageHost = stageWrap.createDiv({ cls: "echo-bottle-stage-host" });
     stageHost.style.flex = "1";
     stageHost.style.minHeight = "0";
     stageHost.style.width = "100%";
@@ -1142,6 +1166,47 @@ class EchoBottleView extends ItemView {
     stageHost.style.background = "#050a0c";
     this.stageHostEl = stageHost;
     this.mountMainIframe();
+
+    // Floating bottom-right PIP / <accessory> toggle pill (matches ⋯ glass pill styling)
+    const pipBtn = stageWrap.createEl("button", {
+      text: "⊞",
+      cls: "echo-bottle-pip-btn",
+      attr: { type: "button", title: "Toggle <accessory> panel" },
+    });
+    pipBtn.style.position = "absolute";
+    pipBtn.style.bottom = "6px";
+    pipBtn.style.right = "6px";
+    pipBtn.style.zIndex = "6";
+    pipBtn.style.height = "20px";
+    pipBtn.style.minWidth = "24px";
+    pipBtn.style.padding = "0 6px";
+    pipBtn.style.display = "inline-flex";
+    pipBtn.style.alignItems = "center";
+    pipBtn.style.justifyContent = "center";
+    pipBtn.style.fontSize = "12px";
+    pipBtn.style.fontWeight = "700";
+    pipBtn.style.lineHeight = "18px";
+    pipBtn.style.borderRadius = "999px";
+    pipBtn.style.border = "1px solid rgba(92, 225, 230, 0.35)";
+    pipBtn.style.background = "rgba(9, 18, 22, 0.86)";
+    pipBtn.style.backdropFilter = "blur(4px)";
+    pipBtn.style.webkitBackdropFilter = "blur(4px)";
+    pipBtn.style.color = "#8be9ed";
+    pipBtn.style.cursor = "pointer";
+    pipBtn.style.touchAction = "manipulation";
+    pipBtn.style.boxShadow = "none";
+    pipBtn.style.transition = "opacity 140ms ease, background 140ms ease, border-color 140ms ease";
+    pipBtn.addEventListener("pointerenter", () => {
+      pipBtn.style.opacity = "1";
+    });
+    pipBtn.addEventListener("pointerleave", () => {
+      pipBtn.style.opacity = this.accessoryOpen ? "0.95" : "0.55";
+    });
+    pipBtn.addEventListener("click", () => {
+      this.toggleAccessoryPanel();
+    });
+    this.accessoryBtnEl = pipBtn;
+    this.updateAccessoryButtonUI();
 
     // 3. Live Reply Strip removed in v0.9.6 (Echo stage + <accessory> handle status cleanly)
     this.replyStripEl = null;
@@ -1630,6 +1695,22 @@ class EchoFocusSenderPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "echo-accessory-ambient",
+      name: "Echo: Accessory -> Ambient",
+      callback: async () => {
+        await this.openAccessoryTarget("accessory");
+      },
+    });
+
+    this.addCommand({
+      id: "echo-accessory-moku",
+      name: "Echo: Accessory -> Moku Oscilloscope",
+      callback: async () => {
+        await this.openAccessoryTarget("moku");
+      },
+    });
+
     this.addSettingTab(new EchoFocusSettingTab(this.app, this));
     this.ensureStyleElement();
     this.app.workspace.onLayoutReady(() => {
@@ -1845,6 +1926,25 @@ class EchoFocusSenderPlugin extends Plugin {
     workspace.revealLeaf(leaf);
     if (leaf.view && typeof leaf.view.toggleAccessoryPanel === "function") {
       leaf.view.toggleAccessoryPanel();
+    }
+  }
+
+  async openAccessoryTarget(target) {
+    const normalized = normalizeAccessoryTarget(target);
+    if (this.settings.accessoryTarget !== normalized) {
+      this.settings.accessoryTarget = normalized;
+      await this.saveSettings();
+    }
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE)[0] || null;
+    if (!leaf) {
+      await this.activateBottleView();
+      leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE)[0] || null;
+    } else {
+      workspace.revealLeaf(leaf);
+    }
+    if (leaf && leaf.view && typeof leaf.view.openAccessoryTarget === "function") {
+      leaf.view.openAccessoryTarget(normalized);
     }
   }
 
