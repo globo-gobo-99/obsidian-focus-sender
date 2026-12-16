@@ -22,13 +22,19 @@ const DEFAULT_SETTINGS = {
   passiveEnabled: true,
   receiveNavigationEnabled: true,
   autoJumpEnabled: false,
-  bottleStyle: "hd",
-  bottleViewMode: "crt",
   bottleAudio: false,
   autoPeekAccessory: false,
   accessoryHeight: 112,
+  accessoryTarget: "accessory",
   hideSidebarFooter: true,
 };
+
+const ALLOWED_ACCESSORY_TARGETS = new Set(["accessory", "moku", "gremlin", "shell"]);
+
+function normalizeAccessoryTarget(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  return ALLOWED_ACCESSORY_TARGETS.has(normalized) ? normalized : "accessory";
+}
 
 function clampAccessoryHeight(value) {
   const n = Number(value);
@@ -103,7 +109,6 @@ class EchoBottleView extends ItemView {
     this._lastAudioUrl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
-    this.viewModeBtnEl = null;
     this.accessoryBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
@@ -134,45 +139,27 @@ class EchoBottleView extends ItemView {
     return "sparkles";
   }
 
-  getViewMode() {
-    return this.plugin && this.plugin.settings && this.plugin.settings.bottleViewMode === "art"
-      ? "art"
-      : "crt";
-  }
-
   buildIframeUrl() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
-    if (this.getViewMode() === "art") {
-      return `${base}/jar?embed=1&bottle_side=right&mute=1&style=art`;
-    }
     const tok = (this.plugin.settings.bearerToken || "").trim();
     const tokPart = tok ? `&token=${encodeURIComponent(tok)}` : "";
     return `${base}/term?embed=1&target=gremlin${tokPart}`;
   }
 
+  getAccessoryTarget() {
+    return normalizeAccessoryTarget(
+      this.plugin && this.plugin.settings ? this.plugin.settings.accessoryTarget : "accessory"
+    );
+  }
+
   buildAccessoryIframeUrl() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
+    const target = this.getAccessoryTarget();
     const tok = (this.plugin.settings.bearerToken || "").trim();
     const tokPart = tok ? `&token=${encodeURIComponent(tok)}` : "";
-    return `${base}/term?embed=1&target=accessory${tokPart}`;
-  }
-
-  updateViewModeButtonUI() {
-    if (!this.viewModeBtnEl) return;
-    const isArt = this.getViewMode() === "art";
-    this.viewModeBtnEl.textContent = isArt ? ">_" : "🎨";
-    this.viewModeBtnEl.style.borderColor = isArt
-      ? "rgba(92, 225, 230, 0.65)"
-      : "rgba(255, 255, 255, 0.16)";
-    this.viewModeBtnEl.style.background = isArt
-      ? "rgba(92, 225, 230, 0.18)"
-      : "rgba(255, 255, 255, 0.06)";
-    this.viewModeBtnEl.style.color = isArt ? "#5ce1e6" : "#e2e8f0";
-    this.viewModeBtnEl.title = isArt
-      ? "HD Art active (tap for Fitted CRT)"
-      : "Fitted CRT active (tap for HD Art)";
+    return `${base}/term?embed=1&target=${encodeURIComponent(target)}${tokPart}`;
   }
 
   updateAccessoryButtonUI() {
@@ -219,33 +206,19 @@ class EchoBottleView extends ItemView {
       return;
     }
 
-    const isArt = this.getViewMode() === "art";
     const iframe = this.stageHostEl.createEl("iframe", {
       attr: {
         src: iframeUrl,
-        allow: isArt ? "autoplay" : "clipboard-read; clipboard-write",
+        allow: "clipboard-read; clipboard-write",
       },
     });
     iframe.style.border = "none";
     iframe.style.width = "100%";
     iframe.style.flex = "1";
     iframe.style.minHeight = "0";
-    iframe.style.background = isArt ? "#0b1016" : "#050a0c";
+    iframe.style.background = "#050a0c";
     iframe.style.display = "block";
-    if (isArt) {
-      iframe.addEventListener("load", () => {
-        this.plugin.pushContextToBottle(null);
-      });
-    }
     this.iframeEl = iframe;
-  }
-
-  async toggleViewMode() {
-    const next = this.getViewMode() === "art" ? "crt" : "art";
-    this.plugin.settings.bottleViewMode = next;
-    await this.plugin.saveSettings();
-    this.updateViewModeButtonUI();
-    this.mountMainIframe();
   }
 
   clearAccessoryAutoCollapseTimer() {
@@ -1107,7 +1080,7 @@ class EchoBottleView extends ItemView {
     fbAudio.style.display = "none";
     this.fallbackAudioEl = fbAudio;
 
-    // 1. Whisper-thin minimalist 3-icon control strip (Obsidian's native header already titles the view)
+    // 1. Whisper-thin minimalist 2-icon control strip (Obsidian's native header already titles the view)
     const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
     toolbar.style.height = "24px";
     toolbar.style.minHeight = "24px";
@@ -1152,13 +1125,7 @@ class EchoBottleView extends ItemView {
     });
     this.updateAudioButtonUI();
 
-    // 2) View toggle (🎨 / >_) — 1-tap swap between Fitted CRT (default) and HD Art
-    this.viewModeBtnEl = makeIconBtn("🎨", "Toggle Fitted CRT / HD Art view", () => {
-      this.toggleViewMode();
-    });
-    this.updateViewModeButtonUI();
-
-    // 3) Collapsible <accessory> panel toggle (⊞)
+    // 2) Collapsible <accessory> panel toggle (⊞)
     this.accessoryBtnEl = makeIconBtn("⊞", "Toggle <accessory> panel", () => {
       this.toggleAccessoryPanel();
     });
@@ -1179,11 +1146,25 @@ class EchoBottleView extends ItemView {
     // 3. Live Reply Strip removed in v0.9.6 (Echo stage + <accessory> handle status cleanly)
     this.replyStripEl = null;
 
-    // Listen for iframe tap-to-pause messages (bottle_tap / jar_toggle_pause)
+    // Listen for iframe tap-to-pause messages and <accessory> target persistence
     this._onWindowMessage = (ev) => {
       if (!ev || !ev.data || typeof ev.data !== "object") return;
       if (ev.data.type === "bottle_tap" || ev.data.type === "jar_toggle_pause") {
         this.togglePlayPauseOrReplay();
+        return;
+      }
+      if (
+        ev.data.type === "echo_term_target" &&
+        this.accessoryIframeEl &&
+        ev.source === this.accessoryIframeEl.contentWindow
+      ) {
+        const rawTarget = String(ev.data.target || "").trim().toLowerCase();
+        if (ALLOWED_ACCESSORY_TARGETS.has(rawTarget) && this.plugin && this.plugin.settings) {
+          if (this.plugin.settings.accessoryTarget !== rawTarget) {
+            this.plugin.settings.accessoryTarget = rawTarget;
+            this.plugin.saveSettings().catch(() => {});
+          }
+        }
       }
     };
     window.addEventListener("message", this._onWindowMessage);
@@ -1406,7 +1387,6 @@ class EchoBottleView extends ItemView {
     this.fallbackAudioEl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
-    this.viewModeBtnEl = null;
     this.accessoryBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;

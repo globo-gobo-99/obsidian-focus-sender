@@ -1,9 +1,9 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "0.9.6",
+  "version": "1.0.0",
   "minAppVersion": "1.5.0",
-  "description": "Unified Echo Leaf for Obsidian: adaptive geometry, zero-jitter HUD overlays, clean iPad glass, 78-340px <accessory> drawer, and single-speaker Safari-priority audio lease.",
+  "description": "Pure-CRT Echo Bottle for Obsidian: libghostty terminal stage, single-row unified target switcher, remembered <accessory> drawer, and single-speaker audio lease.",
   "author": "Echo & Johnny Cache",
   "authorUrl": "https://github.com/globo-gobo-99/obsidian-focus-sender",
   "isDesktopOnly": false
