@@ -1747,6 +1747,25 @@ class EchoFocusSenderPlugin extends Plugin {
     return false;
   }
 
+  isBottleLeafOpen() {
+    if (this.isBottleVisibleInRightSidebar()) return true;
+    if (!this.app || !this.app.workspace) return false;
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+    if (!leaves || !leaves.length) return false;
+    for (const leaf of leaves) {
+      const el = leaf && leaf.view && leaf.view.containerEl;
+      if (!el) continue;
+      if (typeof el.isShown === "function" && el.isShown()) return true;
+      if (el.offsetParent !== null && window.getComputedStyle(el).display !== "none") return true;
+    }
+    return false;
+  }
+
+  showInfoNotice(msg, timeout) {
+    if (this.isBottleLeafOpen()) return null;
+    return new Notice(msg, timeout);
+  }
+
   syncSidebarFooterClass() {
     if (typeof document === "undefined") return;
     this.ensureStyleElement();
@@ -1912,7 +1931,7 @@ class EchoFocusSenderPlugin extends Plugin {
         }),
         throw: true,
       });
-      new Notice("Sent to Echo ✓");
+      this.showInfoNotice("Sent to Echo ✓");
     } catch (err) {
       const detail = err && err.message ? err.message : String(err);
       new Notice(`Echo send failed: ${detail}`);
@@ -2275,7 +2294,7 @@ class EchoFocusSenderPlugin extends Plugin {
         const msg = requireSelection
           ? `Sent selection from ${payload.path} to Echo`
           : `Sent focus (${payload.path}) to Echo`;
-        new Notice(msg);
+        this.showInfoNotice(msg);
       }
       return true;
     } catch (err) {

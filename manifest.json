@@ -1,7 +1,7 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "0.9.0",
+  "version": "0.9.5",
   "minAppVersion": "1.5.0",
   "description": "Unified Echo Leaf for Obsidian: adaptive geometry, zero-jitter HUD overlays, clean iPad glass, 78-340px <accessory> drawer, and single-speaker Safari-priority audio lease.",
   "author": "Echo & Johnny Cache",
