@@ -374,18 +374,13 @@ class EchoBottleView extends ItemView {
     }
   }
 
-  setReplyStatus(text, isMuted = false) {
-    if (!this.replyStripEl) return;
-    const clean = typeof text === "string" ? text.trim() : "";
-    if (!clean) {
+  setReplyStatus(_text, _isMuted = false) {
+    // v0.9.6: middle HTML reply strip permanently removed; keep method as no-op
+    // so SSE/audio playback and paused handlers stay 100% intact.
+    if (this.replyStripEl) {
       this.replyStripEl.textContent = "";
       this.replyStripEl.style.display = "none";
-      return;
     }
-    this.replyStripEl.style.display = "block";
-    this.replyStripEl.textContent = clean;
-    this.replyStripEl.style.color = isMuted ? "#94a3b8" : "#e2e8f0";
-    this.replyStripEl.scrollTop = this.replyStripEl.scrollHeight;
   }
 
   cleanDisplayText(raw) {
@@ -1181,31 +1176,8 @@ class EchoBottleView extends ItemView {
     this.stageHostEl = stageHost;
     this.mountMainIframe();
 
-    // 3. Live Reply Strip (hidden until Echo thinks or replies — zero idle nag)
-    const replyStrip = container.createDiv({
-      cls: "echo-bottle-reply-strip",
-    });
-    replyStrip.style.display = "none";
-    replyStrip.style.maxHeight = "64px";
-    replyStrip.style.overflowY = "auto";
-    replyStrip.style.padding = "5px 8px";
-    replyStrip.style.fontSize = "11px";
-    replyStrip.style.lineHeight = "1.35";
-    replyStrip.style.background = "#0d131c";
-    replyStrip.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
-    replyStrip.style.color = "#e2e8f0";
-    replyStrip.style.flexShrink = "0";
-    replyStrip.style.wordBreak = "break-word";
-    replyStrip.style.cursor = "pointer";
-    replyStrip.title = "Tap to pause or replay Echo";
-    replyStrip.addEventListener("click", () => {
-      if (this.audioPlaying) {
-        this.pauseCurrentAudio();
-      } else if (this._lastAudioUrl) {
-        this.replayLastAudio();
-      }
-    });
-    this.replyStripEl = replyStrip;
+    // 3. Live Reply Strip removed in v0.9.6 (Echo stage + <accessory> handle status cleanly)
+    this.replyStripEl = null;
 
     // Listen for iframe tap-to-pause messages (bottle_tap / jar_toggle_pause)
     this._onWindowMessage = (ev) => {
