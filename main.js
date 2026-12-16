@@ -94,6 +94,7 @@ class EchoBottleView extends ItemView {
     this.audioPlaying = false;
     this._streamSource = null;
     this._streamRetryTimer = null;
+    this._onWindowMessage = null;
     this._seenAudioUrls = new Set();
     this._lastReplyText = "";
     this.clientId = `obsidian-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -263,7 +264,19 @@ class EchoBottleView extends ItemView {
 
   updateReplayButtonUI() {
     if (!this.replayBtnEl) return;
-    this.replayBtnEl.style.opacity = this._lastAudioUrl ? "1" : "0.45";
+    if (this.audioPlaying) {
+      this.replayBtnEl.textContent = "⏸";
+      this.replayBtnEl.title = "Pause Echo audio";
+      this.replayBtnEl.style.opacity = "1";
+      this.replayBtnEl.style.borderColor = "rgba(255, 79, 163, 0.55)";
+      this.replayBtnEl.style.color = "#ff4fa3";
+    } else {
+      this.replayBtnEl.textContent = "▶";
+      this.replayBtnEl.title = "Replay last Echo audio clip";
+      this.replayBtnEl.style.opacity = this._lastAudioUrl ? "1" : "0.45";
+      this.replayBtnEl.style.borderColor = "rgba(255, 255, 255, 0.16)";
+      this.replayBtnEl.style.color = "#e2e8f0";
+    }
   }
 
   async postAudioLease({ claim = false, playing = false, muted = false } = {}) {
@@ -374,6 +387,21 @@ class EchoBottleView extends ItemView {
       } catch (_) {
         // ignore fallback stop errors
       }
+    }
+    this.updateReplayButtonUI();
+  }
+
+  pauseCurrentAudio() {
+    this.stopAndClearAudio();
+    this.postAudioLease({ claim: true, playing: false, muted: !this.audioEnabled });
+    this.setReplyStatus("⏸ Paused", true);
+  }
+
+  togglePlayPauseOrReplay() {
+    if (this.audioPlaying) {
+      this.pauseCurrentAudio();
+    } else {
+      this.replayLastAudio();
     }
   }
 
@@ -487,6 +515,7 @@ class EchoBottleView extends ItemView {
     const nextUrl = this.audioQueue.shift();
     if (!nextUrl) {
       this.audioPlaying = false;
+      this.updateReplayButtonUI();
       this.postAudioLease({ claim: true, playing: false, muted: false });
       if (this._lastReplyText) {
         this.setReplyStatus(this._lastReplyText, false);
@@ -807,8 +836,8 @@ class EchoBottleView extends ItemView {
     });
     this.updateAudioButtonUI();
 
-    this.replayBtnEl = makePill("▶", "Replay last Echo audio clip", () => {
-      this.replayLastAudio();
+    this.replayBtnEl = makePill("▶", "Pause / replay Echo audio", () => {
+      this.togglePlayPauseOrReplay();
     });
     this.updateReplayButtonUI();
 
@@ -880,7 +909,25 @@ class EchoBottleView extends ItemView {
     replyStrip.style.color = "#94a3b8";
     replyStrip.style.flexShrink = "0";
     replyStrip.style.wordBreak = "break-word";
+    replyStrip.style.cursor = "pointer";
+    replyStrip.title = "Tap to pause or replay Echo";
+    replyStrip.addEventListener("click", () => {
+      if (this.audioPlaying) {
+        this.pauseCurrentAudio();
+      } else if (this._lastAudioUrl) {
+        this.replayLastAudio();
+      }
+    });
     this.replyStripEl = replyStrip;
+
+    // Listen for iframe tap-to-pause messages (bottle_tap / jar_toggle_pause)
+    this._onWindowMessage = (ev) => {
+      if (!ev || !ev.data || typeof ev.data !== "object") return;
+      if (ev.data.type === "bottle_tap" || ev.data.type === "jar_toggle_pause") {
+        this.togglePlayPauseOrReplay();
+      }
+    };
+    window.addEventListener("message", this._onWindowMessage);
 
     // 4. 3 Zero-Typing Quick-Action Chips
     const chipsRow = container.createDiv({ cls: "echo-bottle-chips" });
@@ -1001,6 +1048,10 @@ class EchoBottleView extends ItemView {
   }
 
   async onClose() {
+    if (this._onWindowMessage) {
+      window.removeEventListener("message", this._onWindowMessage);
+      this._onWindowMessage = null;
+    }
     this.closeBottleStream();
     this.stopKeepAlive();
     if (this._silentWavUrl) {
