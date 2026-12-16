@@ -50,6 +50,7 @@ class EchoBottleView extends ItemView {
     this.plugin = plugin;
     this.iframeEl = null;
     this.audioCtx = null;
+    this.fallbackAudioEl = null;
     this._currentSourceNode = null;
     this._lastAudioUrl = null;
     this.audioBtnEl = null;
@@ -198,6 +199,23 @@ class EchoBottleView extends ItemView {
     return this.audioCtx;
   }
 
+  unlockFallbackAudioSync() {
+    if (!this.fallbackAudioEl) return;
+    try {
+      this.fallbackAudioEl.src =
+        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      const p = this.fallbackAudioEl.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          this.fallbackAudioEl.pause();
+          this.fallbackAudioEl.currentTime = 0;
+        }).catch(() => {});
+      }
+    } catch (_) {
+      // ignore fallback unlock errors
+    }
+  }
+
   playUnlockChime() {
     const ctx = this.ensureAudioContextSync();
     if (!ctx) return;
@@ -209,7 +227,7 @@ class EchoBottleView extends ItemView {
         osc.type = "sine";
         osc.frequency.setValueAtTime(freq, startAt);
         gain.gain.setValueAtTime(0.0001, startAt);
-        gain.gain.linearRampToValueAtTime(0.12, startAt + 0.008);
+        gain.gain.linearRampToValueAtTime(0.18, startAt + 0.008);
         gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
         osc.connect(gain);
         gain.connect(ctx.destination);
@@ -240,21 +258,77 @@ class EchoBottleView extends ItemView {
       }
       this._currentSourceNode = null;
     }
+    if (this.fallbackAudioEl) {
+      try {
+        this.fallbackAudioEl.onended = null;
+        this.fallbackAudioEl.onerror = null;
+        this.fallbackAudioEl.pause();
+        this.fallbackAudioEl.removeAttribute("src");
+        this.fallbackAudioEl.load();
+      } catch (_) {
+        // ignore fallback stop errors
+      }
+    }
   }
 
   async toggleAudio() {
     this.audioEnabled = !this.audioEnabled;
     this.updateAudioButtonUI();
     if (this.audioEnabled) {
-      // Synchronously unlock WebAudio + play audible confirmation chime inside click gesture
+      // Synchronously unlock WebAudio + fallback <audio> + play audible chime inside click gesture
       this.ensureAudioContextSync();
+      this.unlockFallbackAudioSync();
       this.playUnlockChime();
       await this.postAudioLease({ claim: true, playing: false, muted: false });
       this.reconnectBottleStream();
-      this.setReplyStatus(this._lastReplyText || "🔊 WebAudio armed (chime OK).", false);
+      this.setReplyStatus(this._lastReplyText || "🔊 Audio armed", false);
     } else {
       this.stopAndClearAudio();
       await this.postAudioLease({ claim: false, playing: false, muted: true });
+      this.setReplyStatus(this._lastReplyText || "🔇 Audio off — tap 🔇 Audio", !this._lastReplyText);
+    }
+  }
+
+  playViaFallbackAudio(url) {
+    if (!this.fallbackAudioEl || !this.audioEnabled) {
+      this.audioPlaying = false;
+      this.setReplyStatus("⚠️ Tap ▶ to play", true);
+      return;
+    }
+    const el = this.fallbackAudioEl;
+    el.onended = () => {
+      el.onended = null;
+      el.onerror = null;
+      this.audioPlaying = false;
+      this.playNextAudio();
+    };
+    el.onerror = () => {
+      el.onended = null;
+      el.onerror = null;
+      this.audioPlaying = false;
+      this.setReplyStatus("⚠️ Tap ▶ to play", true);
+      if (this.audioQueue.length > 0 && this.audioEnabled) {
+        this.playNextAudio();
+      } else {
+        this.postAudioLease({ claim: true, playing: false, muted: false });
+      }
+    };
+    try {
+      el.src = url;
+      const p = el.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          el.onended = null;
+          el.onerror = null;
+          this.audioPlaying = false;
+          this.setReplyStatus("⚠️ Tap ▶ to play", true);
+          this.postAudioLease({ claim: true, playing: false, muted: false });
+        });
+      }
+    } catch (_) {
+      this.audioPlaying = false;
+      this.setReplyStatus("⚠️ Tap ▶ to play", true);
+      this.postAudioLease({ claim: true, playing: false, muted: false });
     }
   }
 
@@ -264,6 +338,7 @@ class EchoBottleView extends ItemView {
       return;
     }
     this.ensureAudioContextSync();
+    this.unlockFallbackAudioSync();
     if (!this.audioEnabled) {
       this.audioEnabled = true;
       this.updateAudioButtonUI();
@@ -307,18 +382,31 @@ class EchoBottleView extends ItemView {
     if (!nextUrl) {
       this.audioPlaying = false;
       this.postAudioLease({ claim: true, playing: false, muted: false });
+      if (this._lastReplyText) {
+        this.setReplyStatus(this._lastReplyText, false);
+      } else {
+        this.setReplyStatus("🔊 Audio armed", false);
+      }
       return;
     }
     this.audioPlaying = true;
     this._lastAudioUrl = nextUrl;
     this.updateReplayButtonUI();
     this.postAudioLease({ claim: true, playing: true, muted: false });
+    this.setReplyStatus("🔊 Playing…", false);
 
     try {
       const ctx = this.ensureAudioContextSync();
-      if (!ctx) throw new Error("AudioContext unavailable");
+      if (!ctx) {
+        this.playViaFallbackAudio(nextUrl);
+        return;
+      }
       if (ctx.state === "suspended") {
         await ctx.resume();
+      }
+      if (ctx.state !== "running") {
+        this.playViaFallbackAudio(nextUrl);
+        return;
       }
       const fetchOpts = {};
       const token = (this.plugin.settings.bearerToken || "").trim();
@@ -347,16 +435,9 @@ class EchoBottleView extends ItemView {
         this.playNextAudio();
       };
       src.start(0);
-    } catch (err) {
+    } catch (_) {
       this._currentSourceNode = null;
-      this.audioPlaying = false;
-      const detail = err && err.message ? err.message : String(err);
-      this.setReplyStatus(`⚠️ Audio err: ${detail}`, true);
-      if (this.audioQueue.length > 0 && this.audioEnabled) {
-        this.playNextAudio();
-      } else {
-        this.postAudioLease({ claim: true, playing: false, muted: false });
-      }
+      this.playViaFallbackAudio(nextUrl);
     }
   }
 
@@ -543,6 +624,24 @@ class EchoBottleView extends ItemView {
     container.style.overflow = "hidden";
     container.style.background = "#0b1016";
 
+    // Resume WebAudio synchronously on any user tap inside EchoBottleView
+    const resumeOnGesture = () => {
+      if (this.audioEnabled && this.audioCtx && this.audioCtx.state === "suspended") {
+        try {
+          this.audioCtx.resume();
+        } catch (_) {
+          // ignore resume errors
+        }
+      }
+    };
+    container.addEventListener("pointerdown", resumeOnGesture, { capture: true, passive: true });
+    container.addEventListener("click", resumeOnGesture, { capture: true, passive: true });
+
+    // Hidden unlocked <audio playsinline> fallback element for WKWebView
+    const fbAudio = container.createEl("audio", { attr: { preload: "auto", playsinline: "true" } });
+    fbAudio.style.display = "none";
+    this.fallbackAudioEl = fbAudio;
+
     // 1. Top Toolbar (28px)
     const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
     toolbar.style.height = "28px";
@@ -652,7 +751,7 @@ class EchoBottleView extends ItemView {
     // 3. Live Reply Strip (compact 2-3 line scrollable box)
     const replyStrip = container.createDiv({
       cls: "echo-bottle-reply-strip",
-      text: "Echo Bottle live — tap a chip or ask below.",
+      text: "🔇 Audio off — tap 🔇 Audio",
     });
     replyStrip.style.maxHeight = "64px";
     replyStrip.style.minHeight = "34px";
@@ -798,6 +897,7 @@ class EchoBottleView extends ItemView {
       this.audioCtx = null;
     }
     this.iframeEl = null;
+    this.fallbackAudioEl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
     this.styleBtnEl = null;
