@@ -26,14 +26,14 @@ const DEFAULT_SETTINGS = {
   bottleViewMode: "crt",
   bottleAudio: false,
   autoPeekAccessory: false,
-  accessoryHeight: 148,
+  accessoryHeight: 112,
   hideSidebarFooter: true,
 };
 
 function clampAccessoryHeight(value) {
   const n = Number(value);
-  if (!Number.isFinite(n)) return 148;
-  return Math.max(90, Math.min(340, Math.round(n)));
+  if (!Number.isFinite(n)) return 112;
+  return Math.max(78, Math.min(340, Math.round(n)));
 }
 
 function createSilentWavUrl() {
@@ -108,12 +108,15 @@ class EchoBottleView extends ItemView {
     this.replyStripEl = null;
     this.inputEl = null;
     this.audioEnabled = false;
-    this._pendingWakeAudio = Boolean(plugin && plugin.settings && plugin.settings.bottleAudio);
+    this._pendingWakeAudio = false;
     this.audioQueue = [];
     this.audioPlaying = false;
+    this.leaseHolderClientId = null;
+    this.leaseHolderSurface = null;
     this._streamSource = null;
     this._streamRetryTimer = null;
     this._onWindowMessage = null;
+    this._onVisibilityChange = null;
     this._seenAudioUrls = new Set();
     this._lastReplyText = "";
     this.clientId = `obsidian-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -266,7 +269,7 @@ class EchoBottleView extends ItemView {
 
   getAccessoryHeight() {
     return clampAccessoryHeight(
-      this.plugin && this.plugin.settings ? this.plugin.settings.accessoryHeight : 148
+      this.plugin && this.plugin.settings ? this.plugin.settings.accessoryHeight : 112
     );
   }
 
@@ -393,29 +396,43 @@ class EchoBottleView extends ItemView {
       .trim();
   }
 
+  canPlayHere() {
+    if (!this.audioEnabled) return false;
+    if (this.leaseHolderClientId && this.leaseHolderClientId !== this.clientId) {
+      return false;
+    }
+    return true;
+  }
+
   updateAudioButtonUI() {
     if (!this.audioBtnEl) return;
-    if (this.audioPlaying && this.audioEnabled) {
+    const yieldedToOther = Boolean(
+      this.leaseHolderClientId && this.leaseHolderClientId !== this.clientId
+    );
+    const holderName =
+      this.leaseHolderSurface === "voice_bridge" ? "Safari" : "Another device";
+
+    if (yieldedToOther) {
+      this.audioBtnEl.textContent = "🔇";
+      this.audioBtnEl.title = `Audio: ${holderName} (tap to claim here)`;
+      this.audioBtnEl.style.borderColor = "rgba(255, 209, 102, 0.45)";
+      this.audioBtnEl.style.background = "rgba(255, 209, 102, 0.10)";
+      this.audioBtnEl.style.color = "#ffd166";
+    } else if (this.audioPlaying && this.audioEnabled) {
       this.audioBtnEl.textContent = "🔊";
-      this.audioBtnEl.title = "Echo speaking (tap to mute)";
+      this.audioBtnEl.title = "Audio: Here · speaking (tap to mute)";
       this.audioBtnEl.style.borderColor = "rgba(92, 225, 230, 0.72)";
       this.audioBtnEl.style.background = "rgba(92, 225, 230, 0.20)";
       this.audioBtnEl.style.color = "#5ce1e6";
     } else if (this.audioEnabled) {
       this.audioBtnEl.textContent = "🔊";
-      this.audioBtnEl.title = "Echo audio live (tap to mute)";
+      this.audioBtnEl.title = "Audio: Here (tap to mute)";
       this.audioBtnEl.style.borderColor = "rgba(163, 255, 71, 0.55)";
       this.audioBtnEl.style.background = "rgba(163, 255, 71, 0.14)";
       this.audioBtnEl.style.color = "#a3ff47";
-    } else if (this._pendingWakeAudio) {
-      this.audioBtnEl.textContent = "🔇";
-      this.audioBtnEl.title = "Tap to wake Echo audio";
-      this.audioBtnEl.style.borderColor = "rgba(255, 209, 102, 0.55)";
-      this.audioBtnEl.style.background = "rgba(255, 209, 102, 0.14)";
-      this.audioBtnEl.style.color = "#ffd166";
     } else {
       this.audioBtnEl.textContent = "🔇";
-      this.audioBtnEl.title = "Enable Echo WebAudio playback";
+      this.audioBtnEl.title = "Audio: Off (tap to claim here)";
       this.audioBtnEl.style.borderColor = "rgba(255, 255, 255, 0.14)";
       this.audioBtnEl.style.background = "rgba(255, 255, 255, 0.05)";
       this.audioBtnEl.style.color = "#94a3b8";
@@ -470,9 +487,11 @@ class EchoBottleView extends ItemView {
     }
   }
 
-  armAudioSync({ chime = true } = {}) {
+  armAudioSync({ chime = true, forceClaim = true } = {}) {
     this.audioEnabled = true;
     this._pendingWakeAudio = false;
+    this.leaseHolderClientId = this.clientId;
+    this.leaseHolderSurface = "obsidian";
     this.updateAudioButtonUI();
     this.ensureAudioContextSync();
     this.unlockFallbackAudioSync();
@@ -484,7 +503,7 @@ class EchoBottleView extends ItemView {
       this.plugin.settings.bottleAudio = true;
       this.plugin.saveSettings().catch(() => {});
     }
-    this.postAudioLease({ claim: true, playing: false, muted: false });
+    this.postAudioLease({ claim: true, forceClaim: Boolean(forceClaim), playing: false, muted: false });
     this.reconnectBottleStream();
     if (this._lastReplyText) {
       this.setReplyStatus(this._lastReplyText, false);
@@ -506,26 +525,75 @@ class EchoBottleView extends ItemView {
     }
   }
 
-  async postAudioLease({ claim = false, playing = false, muted = false } = {}) {
+  async syncAudioLeaseFromServer() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return;
     try {
-      await requestUrl({
+      const res = await requestUrl({
+        url: `${base}/v1/voice/audio-lease`,
+        method: "GET",
+        headers: this.plugin.getAuthHeaders(),
+        throw: false,
+      });
+      const data = res && res.json ? res.json : null;
+      if (data && data.ok) {
+        this.leaseHolderClientId = data.client_id || null;
+        this.leaseHolderSurface = data.surface || null;
+        if (this.leaseHolderClientId && this.leaseHolderClientId !== this.clientId && this.audioPlaying) {
+          this.stopAndClearAudio();
+          this.stopKeepAlive();
+        }
+        this.updateAudioButtonUI();
+      }
+    } catch (_) {
+      // fail open offline
+    }
+  }
+
+  async postAudioLease({
+    claim = false,
+    forceClaim = false,
+    release = false,
+    playing = false,
+    muted = false,
+  } = {}) {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return null;
+    try {
+      const foreground =
+        typeof document === "undefined" ? true : document.visibilityState !== "hidden";
+      const res = await requestUrl({
         url: `${base}/v1/voice/audio-lease`,
         method: "POST",
         headers: this.plugin.getAuthHeaders(),
         body: JSON.stringify({
           client_id: this.clientId,
           device: `Obsidian-${this.plugin.getDeviceLabel()}`,
+          surface: "obsidian",
+          foreground,
           claim: Boolean(claim),
+          force_claim: Boolean(forceClaim),
+          release: Boolean(release),
           playing: Boolean(playing),
           muted: Boolean(muted),
           queue_len: this.audioQueue.length,
         }),
         throw: false,
       });
+      const data = res && res.json ? res.json : null;
+      if (data && data.ok) {
+        this.leaseHolderClientId = data.client_id || null;
+        this.leaseHolderSurface = data.surface || null;
+        if (data.granted === false && (claim || forceClaim || playing)) {
+          this.stopAndClearAudio();
+          this.stopKeepAlive();
+        }
+        this.updateAudioButtonUI();
+      }
+      return data;
     } catch (_) {
       // fail open offline
+      return null;
     }
   }
 
@@ -620,7 +688,7 @@ class EchoBottleView extends ItemView {
 
   pauseCurrentAudio() {
     this.stopAndClearAudio();
-    this.postAudioLease({ claim: true, playing: false, muted: !this.audioEnabled });
+    this.postAudioLease({ claim: false, playing: false, muted: !this.audioEnabled });
     this.setReplyStatus("⏸ Paused", true);
   }
 
@@ -633,25 +701,29 @@ class EchoBottleView extends ItemView {
   }
 
   async toggleAudio() {
-    if (!this.audioEnabled) {
-      this.armAudioSync({ chime: true });
+    const yieldedToOther = Boolean(
+      this.leaseHolderClientId && this.leaseHolderClientId !== this.clientId
+    );
+    if (!this.audioEnabled || yieldedToOther) {
+      // Explicit tap on Obsidian's speaker button force-claims the audio lease!
+      this.armAudioSync({ chime: true, forceClaim: true });
     } else {
       this.audioEnabled = false;
       this._pendingWakeAudio = false;
-      this.updateAudioButtonUI();
       this.stopAndClearAudio();
       this.stopKeepAlive();
       if (this.plugin.settings.bottleAudio) {
         this.plugin.settings.bottleAudio = false;
         await this.plugin.saveSettings();
       }
-      await this.postAudioLease({ claim: false, playing: false, muted: true });
+      await this.postAudioLease({ release: true, claim: false, playing: false, muted: true });
+      this.updateAudioButtonUI();
       this.setReplyStatus(this._lastReplyText || "", false);
     }
   }
 
   playViaFallbackAudio(url) {
-    if (!this.fallbackAudioEl || !this.audioEnabled) {
+    if (!this.fallbackAudioEl || !this.canPlayHere()) {
       this.audioPlaying = false;
       this.setReplyStatus("⚠️ Tap ▶ to play", true);
       return;
@@ -668,10 +740,10 @@ class EchoBottleView extends ItemView {
       el.onerror = null;
       this.audioPlaying = false;
       this.setReplyStatus("⚠️ Tap ▶ to play", true);
-      if (this.audioQueue.length > 0 && this.audioEnabled) {
+      if (this.audioQueue.length > 0 && this.canPlayHere()) {
         this.playNextAudio();
       } else {
-        this.postAudioLease({ claim: true, playing: false, muted: false });
+        this.postAudioLease({ claim: false, playing: false, muted: false });
       }
     };
     try {
@@ -683,13 +755,13 @@ class EchoBottleView extends ItemView {
           el.onerror = null;
           this.audioPlaying = false;
           this.setReplyStatus("⚠️ Tap ▶ to play", true);
-          this.postAudioLease({ claim: true, playing: false, muted: false });
+          this.postAudioLease({ claim: false, playing: false, muted: false });
         });
       }
     } catch (_) {
       this.audioPlaying = false;
       this.setReplyStatus("⚠️ Tap ▶ to play", true);
-      this.postAudioLease({ claim: true, playing: false, muted: false });
+      this.postAudioLease({ claim: false, playing: false, muted: false });
     }
   }
 
@@ -700,11 +772,14 @@ class EchoBottleView extends ItemView {
     }
     this.ensureAudioContextSync();
     this.unlockFallbackAudioSync();
-    if (!this.audioEnabled) {
+    if (!this.audioEnabled || !this.canPlayHere()) {
       this.audioEnabled = true;
+      this.leaseHolderClientId = this.clientId;
+      this.leaseHolderSurface = "obsidian";
       this.updateAudioButtonUI();
-      await this.postAudioLease({ claim: true, playing: false, muted: false });
+      await this.postAudioLease({ claim: true, forceClaim: true, playing: false, muted: false });
     }
+    if (!this.canPlayHere()) return;
     const url = this._lastAudioUrl;
     this.stopAndClearAudio();
     this._seenAudioUrls.delete(url);
@@ -721,7 +796,7 @@ class EchoBottleView extends ItemView {
       : `${base}${relOrAbsUrl.startsWith("/") ? "" : "/"}${relOrAbsUrl}`;
     this._lastAudioUrl = fullUrl;
     this.updateReplayButtonUI();
-    if (!this.audioEnabled) return;
+    if (!this.canPlayHere()) return;
     if (this._seenAudioUrls.has(fullUrl)) return;
     this._seenAudioUrls.add(fullUrl);
     if (this._seenAudioUrls.size > 40) {
@@ -735,7 +810,7 @@ class EchoBottleView extends ItemView {
   }
 
   async playNextAudio() {
-    if (!this.audioEnabled) {
+    if (!this.canPlayHere()) {
       this.audioPlaying = false;
       return;
     }
@@ -743,7 +818,7 @@ class EchoBottleView extends ItemView {
     if (!nextUrl) {
       this.audioPlaying = false;
       this.updateReplayButtonUI();
-      this.postAudioLease({ claim: true, playing: false, muted: false });
+      this.postAudioLease({ claim: false, playing: false, muted: false });
       if (this._lastReplyText) {
         this.setReplyStatus(this._lastReplyText, false);
       } else {
@@ -754,7 +829,7 @@ class EchoBottleView extends ItemView {
     this.audioPlaying = true;
     this._lastAudioUrl = nextUrl;
     this.updateReplayButtonUI();
-    this.postAudioLease({ claim: true, playing: true, muted: false });
+    this.postAudioLease({ claim: false, playing: true, muted: false });
     this.setReplyStatus("🔊 Playing…", false);
 
     try {
@@ -896,16 +971,20 @@ class EchoBottleView extends ItemView {
       }
       return;
     }
-    if (type === "replay_queue" && this.audioEnabled && Array.isArray(msg.urls)) {
+    if (type === "replay_queue" && this.canPlayHere() && Array.isArray(msg.urls)) {
       for (const u of msg.urls) {
         this.enqueueAudioUrl(u);
       }
       return;
     }
     if (type === "audio_lease") {
-      if (msg.client_id && msg.client_id !== this.clientId && this.audioPlaying) {
+      this.leaseHolderClientId = msg.client_id || null;
+      this.leaseHolderSurface = msg.surface || null;
+      if (this.leaseHolderClientId && this.leaseHolderClientId !== this.clientId) {
         this.stopAndClearAudio();
+        this.stopKeepAlive();
       }
+      this.updateAudioButtonUI();
       return;
     }
     if (type === "playback_control" && msg.action === "toggle_pause" && this.audioCtx) {
@@ -996,28 +1075,37 @@ class EchoBottleView extends ItemView {
     container.style.overflow = "hidden";
     container.style.background = "#0b1016";
 
-    // Auto-wake persisted audio OR resume suspended WebAudio synchronously on any user tap
-    const resumeOnGesture = (ev) => {
-      if (this._pendingWakeAudio && !this.audioEnabled) {
-        if (ev && ev.target === this.audioBtnEl) return;
-        this.armAudioSync({ chime: true });
-        return;
+    // Only resume an already-enabled & lease-owning AudioContext on gesture (never auto-claim on random taps!)
+    const resumeOnGesture = () => {
+      if (!this.canPlayHere()) return;
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        try {
+          this.audioCtx.resume();
+        } catch (_) {
+          // ignore resume errors
+        }
       }
-      if (this.audioEnabled) {
-        if (this.audioCtx && this.audioCtx.state === "suspended") {
-          try {
-            this.audioCtx.resume();
-          } catch (_) {
-            // ignore resume errors
-          }
-        }
-        if (this._silentKeepAliveEl && this._silentKeepAliveEl.paused) {
-          this.startKeepAliveSync();
-        }
+      if (this._silentKeepAliveEl && this._silentKeepAliveEl.paused) {
+        this.startKeepAliveSync();
       }
     };
     container.addEventListener("pointerdown", resumeOnGesture, { capture: true, passive: true });
     container.addEventListener("click", resumeOnGesture, { capture: true, passive: true });
+
+    // Release audio lease immediately when Obsidian goes to background so Safari cleanly owns audio
+    this._onVisibilityChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") {
+        if (this.audioEnabled || this.leaseHolderClientId === this.clientId) {
+          this.stopAndClearAudio();
+          this.stopKeepAlive();
+          this.postAudioLease({ release: true, claim: false, playing: false, muted: true });
+        }
+      } else {
+        this.syncAudioLeaseFromServer();
+      }
+    };
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
 
     // Hidden unlocked <audio playsinline> fallback element for WKWebView
     const fbAudio = container.createEl("audio", { attr: { preload: "auto", playsinline: "true" } });
@@ -1155,8 +1243,8 @@ class EchoBottleView extends ItemView {
 
     let draggingDivider = false;
     let dragStartY = 0;
-    let dragStartH = 148;
-    let dragCurrentH = 148;
+    let dragStartH = 112;
+    let dragCurrentH = 112;
     let dragRafId = null;
 
     const setIframePointerEvents = (value) => {
@@ -1296,6 +1384,7 @@ class EchoBottleView extends ItemView {
     });
 
     this.reconnectBottleStream();
+    this.syncAudioLeaseFromServer();
     this.plugin.syncSidebarFooterClass();
     window.requestAnimationFrame(() => this.plugin.syncSidebarFooterClass());
   }
@@ -1304,6 +1393,10 @@ class EchoBottleView extends ItemView {
     if (this._onWindowMessage) {
       window.removeEventListener("message", this._onWindowMessage);
       this._onWindowMessage = null;
+    }
+    if (this._onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._onVisibilityChange = null;
     }
     this.closeBottleStream();
     this.stopKeepAlive();
@@ -1316,12 +1409,11 @@ class EchoBottleView extends ItemView {
       this._silentWavUrl = null;
     }
     this._silentKeepAliveEl = null;
-    if (this.audioEnabled) {
-      this.audioEnabled = false;
-      this.stopAndClearAudio();
-      this.postAudioLease({ claim: false, playing: false, muted: true });
-    } else {
-      this.stopAndClearAudio();
+    const heldLease = this.audioEnabled || this.leaseHolderClientId === this.clientId;
+    this.audioEnabled = false;
+    this.stopAndClearAudio();
+    if (heldLease) {
+      this.postAudioLease({ release: true, claim: false, playing: false, muted: true });
     }
     if (this.audioCtx) {
       try {
@@ -1601,10 +1693,17 @@ class EchoFocusSenderPlugin extends Plugin {
     const style = document.createElement("style");
     style.id = "echo-focus-sender-style";
     style.textContent = [
+      "body.echo-hide-right-footer .workspace-drawer.mod-right .workspace-drawer-header,",
+      "body.echo-hide-right-footer .workspace-split.mod-right-split .workspace-drawer-header,",
       "body.echo-hide-right-footer .workspace-drawer.mod-right .workspace-drawer-footer,",
       "body.echo-hide-right-footer .workspace-drawer.mod-right .status-bar,",
+      "body.echo-hide-right-footer .workspace-split.mod-right-split .status-bar,",
       "body.echo-hide-right-footer .workspace-drawer.mod-right .mobile-toolbar {",
       "  display: none !important;",
+      "}",
+      "body.echo-hide-right-footer .workspace-drawer.mod-right .workspace-drawer-inner {",
+      "  padding-bottom: 0 !important;",
+      "  margin-bottom: 0 !important;",
       "}",
     ].join("\n");
     document.head.appendChild(style);
@@ -1621,20 +1720,28 @@ class EchoFocusSenderPlugin extends Plugin {
     if (!this.app || !this.app.workspace) return false;
     const { workspace } = this.app;
     const rightSplit = workspace.rightSplit;
-    if (rightSplit && rightSplit.collapsed) return false;
     const leaves = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
     if (!leaves || !leaves.length) return false;
     for (const leaf of leaves) {
       if (!leaf || !leaf.view || !leaf.view.containerEl) continue;
       const el = leaf.view.containerEl;
-      const inRight =
-        (typeof leaf.getRoot === "function" && rightSplit && leaf.getRoot() === rightSplit) ||
-        Boolean(el.closest && el.closest(".workspace-drawer.mod-right, .workspace-split.mod-right-split"));
-      if (!inRight) continue;
-      const shown =
-        typeof el.isShown === "function"
-          ? el.isShown()
-          : el.offsetParent !== null && window.getComputedStyle(el).display !== "none";
+      const inRightDrawer = Boolean(
+        el.closest && el.closest(".workspace-drawer.mod-right, .workspace-split.mod-right-split")
+      );
+      const inRightRoot =
+        Boolean(rightSplit && !rightSplit.collapsed) &&
+        typeof leaf.getRoot === "function" &&
+        leaf.getRoot() === rightSplit;
+      if (!inRightDrawer && !inRightRoot) continue;
+      let shown = false;
+      if (typeof el.isShown === "function") {
+        shown = el.isShown();
+      } else if (el.offsetParent !== null && window.getComputedStyle(el).display !== "none") {
+        shown = true;
+      } else if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        shown = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== "hidden";
+      }
       if (shown) return true;
     }
     return false;
