@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS = {
   passiveEnabled: true,
   receiveNavigationEnabled: true,
   autoJumpEnabled: false,
+  bottleStyle: "hd",
 };
 
 const PASSIVE_DEBOUNCE_MS = 1500;
@@ -53,6 +54,7 @@ class EchoBottleView extends ItemView {
     this._lastAudioUrl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
+    this.styleBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
     this.audioEnabled = false;
@@ -80,7 +82,31 @@ class EchoBottleView extends ItemView {
   buildIframeUrl() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
-    return `${base}/jar?embed=1&bottle_side=right&mute=1`;
+    const styleParam = this.plugin.settings.bottleStyle === "braille" ? "&style=braille" : "";
+    return `${base}/jar?embed=1&bottle_side=right&mute=1${styleParam}`;
+  }
+
+  updateStyleButtonUI() {
+    if (!this.styleBtnEl) return;
+    const isBraille = this.plugin.settings.bottleStyle === "braille";
+    this.styleBtnEl.style.borderColor = isBraille
+      ? "rgba(92, 225, 230, 0.65)"
+      : "rgba(255, 255, 255, 0.16)";
+    this.styleBtnEl.style.background = isBraille
+      ? "rgba(92, 225, 230, 0.18)"
+      : "rgba(255, 255, 255, 0.06)";
+    this.styleBtnEl.style.color = isBraille ? "#5ce1e6" : "#e2e8f0";
+    this.styleBtnEl.title = isBraille
+      ? "Braille Phosphor CRT active (tap for HD)"
+      : "Switch Echo Bottle to Braille Phosphor CRT";
+  }
+
+  async toggleBottleStyle() {
+    const next = this.plugin.settings.bottleStyle === "braille" ? "hd" : "braille";
+    this.plugin.settings.bottleStyle = next;
+    await this.plugin.saveSettings();
+    this.updateStyleButtonUI();
+    this.postContext({ type: "set_style", style: next });
   }
 
   reloadIframe() {
@@ -571,6 +597,11 @@ class EchoBottleView extends ItemView {
     });
     this.updateReplayButtonUI();
 
+    this.styleBtnEl = makePill("⣿", "Toggle Braille Phosphor CRT mode", () => {
+      this.toggleBottleStyle();
+    });
+    this.updateStyleButtonUI();
+
     makePill("📍 Sync", "Push active note & selection to Echo", async () => {
       this.plugin.pushContextToBottle(null);
       await this.plugin.sendActiveFocus({ manual: true, requireSelection: false });
@@ -609,6 +640,10 @@ class EchoBottleView extends ItemView {
       iframe.style.background = "#0b1016";
       iframe.style.display = "block";
       iframe.addEventListener("load", () => {
+        this.postContext({
+          type: "set_style",
+          style: this.plugin.settings.bottleStyle === "braille" ? "braille" : "hd",
+        });
         this.plugin.pushContextToBottle(null);
       });
       this.iframeEl = iframe;
@@ -765,6 +800,7 @@ class EchoBottleView extends ItemView {
     this.iframeEl = null;
     this.audioBtnEl = null;
     this.replayBtnEl = null;
+    this.styleBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
   }
