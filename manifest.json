@@ -1,9 +1,9 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.5.0",
-  "description": "Streams active note, heading, cursor line, and selection focus to Echo (echo-api-d) for live [obsidian-sense] context on Desktop and iPadOS.",
+  "description": "Streams active note, heading, cursor line, and selection focus to Echo (echo-api-d), receives Navi Fairy cues, and embeds Echo Bottle inside an Obsidian sidebar leaf.",
   "author": "Echo & Johnny Cache",
   "authorUrl": "https://github.com/globo-gobo-99/obsidian-focus-sender",
   "isDesktopOnly": false
