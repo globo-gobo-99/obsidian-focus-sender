@@ -48,6 +48,18 @@ class EchoBottleView extends ItemView {
     super(leaf);
     this.plugin = plugin;
     this.iframeEl = null;
+    this.audioEl = null;
+    this.audioBtnEl = null;
+    this.replyStripEl = null;
+    this.inputEl = null;
+    this.audioEnabled = false;
+    this.audioQueue = [];
+    this.audioPlaying = false;
+    this._streamSource = null;
+    this._streamRetryTimer = null;
+    this._seenAudioUrls = new Set();
+    this._lastReplyText = "";
+    this.clientId = `obsidian-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   }
 
   getViewType() {
@@ -65,7 +77,7 @@ class EchoBottleView extends ItemView {
   buildIframeUrl() {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return "";
-    return `${base}/jar?embed=1&bottle_side=right`;
+    return `${base}/jar?embed=1&bottle_side=right&mute=1`;
   }
 
   reloadIframe() {
@@ -74,6 +86,7 @@ class EchoBottleView extends ItemView {
     if (!url) return;
     const sep = url.includes("?") ? "&" : "?";
     this.iframeEl.src = `${url}${sep}_r=${Date.now()}`;
+    this.reconnectBottleStream();
   }
 
   postContext(payload) {
@@ -82,6 +95,294 @@ class EchoBottleView extends ItemView {
       this.iframeEl.contentWindow.postMessage(payload, "*");
     } catch (_) {
       // ignore cross-origin / detached iframe errors
+    }
+  }
+
+  setReplyStatus(text, isMuted = false) {
+    if (!this.replyStripEl) return;
+    this.replyStripEl.textContent = text;
+    this.replyStripEl.style.color = isMuted ? "#94a3b8" : "#e2e8f0";
+    this.replyStripEl.scrollTop = this.replyStripEl.scrollHeight;
+  }
+
+  cleanDisplayText(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    return raw
+      .replace(/\[(?:stage|emotion|mood|sfx|voice|cue|emote):[^\]]*\]/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  updateAudioButtonUI() {
+    if (!this.audioBtnEl) return;
+    this.audioBtnEl.textContent = this.audioEnabled ? "🔊 Audio" : "🔇 Audio";
+    this.audioBtnEl.style.borderColor = this.audioEnabled
+      ? "rgba(163, 255, 71, 0.55)"
+      : "rgba(255, 255, 255, 0.16)";
+    this.audioBtnEl.style.background = this.audioEnabled
+      ? "rgba(163, 255, 71, 0.14)"
+      : "rgba(255, 255, 255, 0.06)";
+    this.audioBtnEl.style.color = this.audioEnabled ? "#a3ff47" : "#e2e8f0";
+  }
+
+  async postAudioLease({ claim = false, playing = false, muted = false } = {}) {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return;
+    try {
+      await requestUrl({
+        url: `${base}/v1/voice/audio-lease`,
+        method: "POST",
+        headers: this.plugin.getAuthHeaders(),
+        body: JSON.stringify({
+          client_id: this.clientId,
+          device: `Obsidian-${this.plugin.getDeviceLabel()}`,
+          claim: Boolean(claim),
+          playing: Boolean(playing),
+          muted: Boolean(muted),
+          queue_len: this.audioQueue.length,
+        }),
+        throw: false,
+      });
+    } catch (_) {
+      // fail open offline
+    }
+  }
+
+  unlockAudioElement() {
+    if (!this.audioEl) return;
+    try {
+      // Silent 1-frame WAV data URI unlocks WKWebView audio synchronously inside user gesture
+      this.audioEl.src =
+        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      const p = this.audioEl.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          this.audioEl.pause();
+          this.audioEl.currentTime = 0;
+        }).catch(() => {});
+      }
+    } catch (_) {
+      // ignore unlock errors
+    }
+  }
+
+  stopAndClearAudio() {
+    this.audioQueue.length = 0;
+    this.audioPlaying = false;
+    if (this.audioEl) {
+      try {
+        this.audioEl.pause();
+        this.audioEl.removeAttribute("src");
+        this.audioEl.load();
+      } catch (_) {
+        // ignore audio reset errors
+      }
+    }
+  }
+
+  async toggleAudio() {
+    this.audioEnabled = !this.audioEnabled;
+    this.updateAudioButtonUI();
+    if (this.audioEnabled) {
+      this.unlockAudioElement();
+      await this.postAudioLease({ claim: true, playing: false, muted: false });
+      this.reconnectBottleStream();
+      this.setReplyStatus(this._lastReplyText || "🔊 Foreground audio armed.", false);
+    } else {
+      this.stopAndClearAudio();
+      await this.postAudioLease({ claim: false, playing: false, muted: true });
+    }
+  }
+
+  enqueueAudioUrl(relOrAbsUrl) {
+    if (!this.audioEnabled || !relOrAbsUrl || typeof relOrAbsUrl !== "string") return;
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return;
+    const fullUrl = /^https?:\/\//i.test(relOrAbsUrl)
+      ? relOrAbsUrl
+      : `${base}${relOrAbsUrl.startsWith("/") ? "" : "/"}${relOrAbsUrl}`;
+    if (this._seenAudioUrls.has(fullUrl)) return;
+    this._seenAudioUrls.add(fullUrl);
+    if (this._seenAudioUrls.size > 40) {
+      const first = this._seenAudioUrls.values().next().value;
+      if (first) this._seenAudioUrls.delete(first);
+    }
+    this.audioQueue.push(fullUrl);
+    if (!this.audioPlaying) {
+      this.playNextAudio();
+    }
+  }
+
+  playNextAudio() {
+    if (!this.audioEnabled || !this.audioEl) {
+      this.audioPlaying = false;
+      return;
+    }
+    const nextUrl = this.audioQueue.shift();
+    if (!nextUrl) {
+      this.audioPlaying = false;
+      this.postAudioLease({ claim: true, playing: false, muted: false });
+      return;
+    }
+    this.audioPlaying = true;
+    this.postAudioLease({ claim: true, playing: true, muted: false });
+    try {
+      this.audioEl.src = nextUrl;
+      const p = this.audioEl.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          this.audioPlaying = false;
+          this.playNextAudio();
+        });
+      }
+    } catch (_) {
+      this.audioPlaying = false;
+      this.playNextAudio();
+    }
+  }
+
+  closeBottleStream() {
+    if (this._streamRetryTimer !== null) {
+      window.clearTimeout(this._streamRetryTimer);
+      this._streamRetryTimer = null;
+    }
+    if (this._streamSource) {
+      try {
+        this._streamSource.close();
+      } catch (_) {
+        // ignore close errors
+      }
+      this._streamSource = null;
+    }
+  }
+
+  reconnectBottleStream() {
+    this.closeBottleStream();
+    if (typeof EventSource === "undefined") return;
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return;
+
+    const url = `${base}/v1/events?topics=voice,stage`;
+    try {
+      const es = new EventSource(url);
+      this._streamSource = es;
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg && typeof msg === "object") {
+            this.handleBottleEvent(msg);
+          }
+        } catch (_) {
+          // ignore malformed SSE payload
+        }
+      };
+      es.onerror = () => {
+        if (es.readyState === EventSource.CLOSED) {
+          this.closeBottleStream();
+          this._streamRetryTimer = window.setTimeout(() => {
+            this.reconnectBottleStream();
+          }, 12000);
+        }
+      };
+    } catch (_) {
+      // fail open offline
+    }
+  }
+
+  handleBottleEvent(msg) {
+    const type = msg.type;
+    if (type === "state") {
+      if (msg.state === "thinking") {
+        const thought = msg.thought ? `💭 ${msg.thought}` : "💭 Thinking…";
+        this.setReplyStatus(thought, true);
+      } else if ((msg.state === "ready" || msg.state === "idle") && this._lastReplyText) {
+        this.setReplyStatus(this._lastReplyText, false);
+      }
+      return;
+    }
+    if (type === "reply") {
+      const text = this.cleanDisplayText(msg.spoken_text || msg.text || "");
+      if (text) {
+        this._lastReplyText = text;
+        this.setReplyStatus(text, false);
+      }
+      if (this.audioEnabled && msg.audio_url && !msg.muted) {
+        this.enqueueAudioUrl(msg.audio_url);
+      }
+      return;
+    }
+    if (type === "replay") {
+      const text = this.cleanDisplayText(msg.text || "");
+      if (text) {
+        this._lastReplyText = text;
+        this.setReplyStatus(text, false);
+      }
+      if (this.audioEnabled && msg.audio_url) {
+        this._seenAudioUrls.delete(msg.audio_url);
+        this.enqueueAudioUrl(msg.audio_url);
+      }
+      return;
+    }
+    if (type === "replay_queue" && this.audioEnabled && Array.isArray(msg.urls)) {
+      for (const u of msg.urls) {
+        this.enqueueAudioUrl(u);
+      }
+      return;
+    }
+    if (type === "audio_lease") {
+      if (msg.client_id && msg.client_id !== this.clientId && this.audioPlaying) {
+        this.stopAndClearAudio();
+      }
+      return;
+    }
+    if (type === "playback_control" && msg.action === "toggle_pause" && this.audioEl) {
+      if (!this.audioEl.paused) {
+        this.audioEl.pause();
+      } else if (this.audioEnabled && this.audioEl.src) {
+        this.audioEl.play().catch(() => {});
+      }
+    }
+  }
+
+  async sendToEcho(rawText, { includeSelection = true } = {}) {
+    const msg = (rawText || "").trim();
+    if (!msg) return;
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Bottle: configure Endpoint URL in settings");
+      return;
+    }
+
+    this.plugin.pushContextToBottle(null);
+    const focusPayload = this.plugin.buildFocusPayload(null);
+    await this.plugin.sendActiveFocus({ manual: false, requireSelection: false, force: true });
+
+    const fileLabel =
+      (focusPayload && focusPayload.path) ||
+      (this.plugin._lastKnownFile && this.plugin._lastKnownFile.path) ||
+      "Obsidian";
+    let outbound = `[Obsidian: ${fileLabel}] ${msg}`;
+    if (includeSelection && focusPayload && focusPayload.selection_preview) {
+      const sel = focusPayload.selection_preview.slice(0, 400);
+      outbound += `\nSelection: "${sel}"`;
+    }
+
+    this.setReplyStatus("Sent ✓ — waiting for Echo…", true);
+    try {
+      await requestUrl({
+        url: `${base}/api/send`,
+        method: "POST",
+        headers: this.plugin.getAuthHeaders(),
+        body: JSON.stringify({
+          text: outbound,
+          device: this.plugin.getDeviceLabel(),
+        }),
+        throw: true,
+      });
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      this.setReplyStatus(`Send failed: ${detail}`, true);
+      new Notice(`Echo send failed: ${detail}`);
     }
   }
 
@@ -119,14 +420,22 @@ class EchoBottleView extends ItemView {
     container.style.overflow = "hidden";
     container.style.background = "#0b1016";
 
+    // Hidden foreground <audio> element for iPadOS/Desktop WKWebView sequential playback
+    const audio = container.createEl("audio", { attr: { preload: "auto", playsinline: "true" } });
+    audio.style.display = "none";
+    audio.addEventListener("ended", () => this.playNextAudio());
+    audio.addEventListener("error", () => this.playNextAudio());
+    this.audioEl = audio;
+
+    // 1. Top Toolbar (28px)
     const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
     toolbar.style.height = "28px";
     toolbar.style.minHeight = "28px";
     toolbar.style.display = "flex";
     toolbar.style.alignItems = "center";
     toolbar.style.justifyContent = "space-between";
-    toolbar.style.padding = "0 8px";
-    toolbar.style.gap = "6px";
+    toolbar.style.padding = "0 6px";
+    toolbar.style.gap = "4px";
     toolbar.style.background = "#0f151e";
     toolbar.style.borderBottom = "1px solid rgba(255, 255, 255, 0.08)";
     toolbar.style.flexShrink = "0";
@@ -143,13 +452,13 @@ class EchoBottleView extends ItemView {
     const actions = toolbar.createDiv({ cls: "echo-bottle-actions" });
     actions.style.display = "flex";
     actions.style.alignItems = "center";
-    actions.style.gap = "4px";
+    actions.style.gap = "3px";
     actions.style.flexShrink = "0";
 
     const makePill = (label, title, onClick) => {
       const btn = actions.createEl("button", { text: label, attr: { type: "button", title } });
       btn.style.height = "20px";
-      btn.style.padding = "0 7px";
+      btn.style.padding = "0 6px";
       btn.style.fontSize = "10px";
       btn.style.lineHeight = "18px";
       btn.style.borderRadius = "999px";
@@ -161,6 +470,11 @@ class EchoBottleView extends ItemView {
       btn.addEventListener("click", onClick);
       return btn;
     };
+
+    this.audioBtnEl = makePill("🔇 Audio", "Toggle foreground Echo voice playback in Obsidian", () => {
+      this.toggleAudio();
+    });
+    this.updateAudioButtonUI();
 
     makePill("📍 Sync", "Push active note & selection to Echo", async () => {
       this.plugin.pushContextToBottle(null);
@@ -175,6 +489,7 @@ class EchoBottleView extends ItemView {
       this.reloadIframe();
     });
 
+    // 2. Echo Bottle Stage iframe
     const iframeUrl = this.buildIframeUrl();
     if (!iframeUrl) {
       const empty = container.createDiv({
@@ -183,30 +498,170 @@ class EchoBottleView extends ItemView {
       empty.style.padding = "16px";
       empty.style.fontSize = "12px";
       empty.style.color = "#94a3b8";
+      empty.style.flex = "1";
       this.iframeEl = null;
-      return;
+    } else {
+      const iframe = container.createEl("iframe", {
+        attr: {
+          src: iframeUrl,
+          allow: "autoplay",
+        },
+      });
+      iframe.style.border = "none";
+      iframe.style.width = "100%";
+      iframe.style.flex = "1";
+      iframe.style.minHeight = "140px";
+      iframe.style.background = "#0b1016";
+      iframe.style.display = "block";
+      iframe.addEventListener("load", () => {
+        this.plugin.pushContextToBottle(null);
+      });
+      this.iframeEl = iframe;
     }
 
-    const iframe = container.createEl("iframe", {
+    // 3. Live Reply Strip (compact 2-3 line scrollable box)
+    const replyStrip = container.createDiv({
+      cls: "echo-bottle-reply-strip",
+      text: "Echo Bottle live — tap a chip or ask below.",
+    });
+    replyStrip.style.maxHeight = "64px";
+    replyStrip.style.minHeight = "34px";
+    replyStrip.style.overflowY = "auto";
+    replyStrip.style.padding = "6px 8px";
+    replyStrip.style.fontSize = "11px";
+    replyStrip.style.lineHeight = "1.35";
+    replyStrip.style.background = "#0d131c";
+    replyStrip.style.borderTop = "1px solid rgba(255, 255, 255, 0.08)";
+    replyStrip.style.color = "#94a3b8";
+    replyStrip.style.flexShrink = "0";
+    replyStrip.style.wordBreak = "break-word";
+    this.replyStripEl = replyStrip;
+
+    // 4. 3 Zero-Typing Quick-Action Chips
+    const chipsRow = container.createDiv({ cls: "echo-bottle-chips" });
+    chipsRow.style.display = "flex";
+    chipsRow.style.alignItems = "center";
+    chipsRow.style.gap = "4px";
+    chipsRow.style.padding = "4px 6px";
+    chipsRow.style.background = "#0f151e";
+    chipsRow.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
+    chipsRow.style.flexShrink = "0";
+
+    const makeChip = (label, title, onClick) => {
+      const chip = chipsRow.createEl("button", { text: label, attr: { type: "button", title } });
+      chip.style.flex = "1";
+      chip.style.height = "22px";
+      chip.style.padding = "0 6px";
+      chip.style.fontSize = "10px";
+      chip.style.lineHeight = "20px";
+      chip.style.borderRadius = "999px";
+      chip.style.border = "1px solid rgba(255, 255, 255, 0.14)";
+      chip.style.background = "rgba(255, 255, 255, 0.05)";
+      chip.style.color = "#cbd5e1";
+      chip.style.cursor = "pointer";
+      chip.style.whiteSpace = "nowrap";
+      chip.style.overflow = "hidden";
+      chip.style.textOverflow = "ellipsis";
+      chip.style.boxShadow = "none";
+      chip.addEventListener("click", onClick);
+      return chip;
+    };
+
+    const currentFilePath = () => {
+      const f = this.plugin.app.workspace.getActiveFile() || this.plugin._lastKnownFile;
+      return f ? f.path : "current note";
+    };
+
+    makeChip("👀 Look Here", "Send active note, heading & selection to Echo", async () => {
+      const focus = this.plugin.buildFocusPayload(null);
+      const headingPart = focus && focus.heading ? ` (heading: ${focus.heading})` : "";
+      await this.sendToEcho(`Look at this note/selection${headingPart}`, { includeSelection: true });
+    });
+
+    makeChip("✏️ @E:", "Ask Echo to answer @E: margin notes in this file", async () => {
+      await this.sendToEcho(`Answer my @E: margin notes in ${currentFilePath()}`, {
+        includeSelection: false,
+      });
+    });
+
+    makeChip("🩷 Canvas", "Ask Echo to check latest pink-ink strokes", async () => {
+      await this.sendToEcho(`Check my latest pink-ink strokes on ${currentFilePath()}`, {
+        includeSelection: false,
+      });
+    });
+
+    // 5. Inline Mini-Composer docked at bottom
+    const composer = container.createDiv({ cls: "echo-bottle-composer" });
+    composer.style.display = "flex";
+    composer.style.alignItems = "center";
+    composer.style.gap = "4px";
+    composer.style.padding = "5px 6px 6px";
+    composer.style.background = "#0f151e";
+    composer.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
+    composer.style.flexShrink = "0";
+
+    const input = composer.createEl("input", {
       attr: {
-        src: iframeUrl,
-        allow: "autoplay",
+        type: "text",
+        placeholder: "Ask Echo…",
+        autocomplete: "off",
       },
     });
-    iframe.style.border = "none";
-    iframe.style.width = "100%";
-    iframe.style.flex = "1";
-    iframe.style.minHeight = "0";
-    iframe.style.background = "#0b1016";
-    iframe.style.display = "block";
-    iframe.addEventListener("load", () => {
-      this.plugin.pushContextToBottle(null);
+    input.style.flex = "1";
+    input.style.minWidth = "0";
+    input.style.height = "26px";
+    input.style.padding = "0 8px";
+    input.style.fontSize = "12px";
+    input.style.borderRadius = "6px";
+    input.style.border = "1px solid rgba(255, 255, 255, 0.14)";
+    input.style.background = "#141c27";
+    input.style.color = "#f1f5f9";
+    this.inputEl = input;
+
+    const sendBtn = composer.createEl("button", {
+      text: "➤",
+      attr: { type: "button", title: "Send message to Echo" },
     });
-    this.iframeEl = iframe;
+    sendBtn.style.height = "26px";
+    sendBtn.style.padding = "0 9px";
+    sendBtn.style.fontSize = "12px";
+    sendBtn.style.borderRadius = "6px";
+    sendBtn.style.border = "1px solid rgba(92, 225, 230, 0.45)";
+    sendBtn.style.background = "rgba(92, 225, 230, 0.14)";
+    sendBtn.style.color = "#5ce1e6";
+    sendBtn.style.cursor = "pointer";
+    sendBtn.style.boxShadow = "none";
+
+    const submitComposer = async () => {
+      const val = (input.value || "").trim();
+      if (!val) return;
+      input.value = "";
+      await this.sendToEcho(val, { includeSelection: true });
+    };
+
+    sendBtn.addEventListener("click", submitComposer);
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        submitComposer();
+      }
+    });
+
+    this.reconnectBottleStream();
   }
 
   async onClose() {
+    this.closeBottleStream();
+    if (this.audioEnabled) {
+      this.audioEnabled = false;
+      this.stopAndClearAudio();
+      this.postAudioLease({ claim: false, playing: false, muted: true });
+    }
     this.iframeEl = null;
+    this.audioEl = null;
+    this.audioBtnEl = null;
+    this.replyStripEl = null;
+    this.inputEl = null;
   }
 }
 
@@ -653,7 +1108,7 @@ class EchoFocusSenderPlugin extends Plugin {
     }, PASSIVE_DEBOUNCE_MS);
   }
 
-  async sendActiveFocus({ manual = false, requireSelection = false, explicitFile = null } = {}) {
+  async sendActiveFocus({ manual = false, requireSelection = false, explicitFile = null, force = false } = {}) {
     const base = this.getNormalizedBaseUrl();
     if (!base) {
       if (manual) new Notice("Echo Focus Sender: configure Endpoint URL in settings");
@@ -671,7 +1126,7 @@ class EchoFocusSenderPlugin extends Plugin {
       return false;
     }
 
-    if (!manual) {
+    if (!manual && !force) {
       const passiveKey = `${payload.path}|${payload.heading || ""}`;
       const now = Date.now();
       if (passiveKey === this._lastPassiveKey && now - this._lastPassiveAt < PASSIVE_DEDUPE_MS) {
