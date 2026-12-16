@@ -163,7 +163,14 @@ class EchoBottleView extends ItemView {
 
   setReplyStatus(text, isMuted = false) {
     if (!this.replyStripEl) return;
-    this.replyStripEl.textContent = text;
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) {
+      this.replyStripEl.textContent = "";
+      this.replyStripEl.style.display = "none";
+      return;
+    }
+    this.replyStripEl.style.display = "block";
+    this.replyStripEl.textContent = clean;
     this.replyStripEl.style.color = isMuted ? "#94a3b8" : "#e2e8f0";
     this.replyStripEl.scrollTop = this.replyStripEl.scrollHeight;
   }
@@ -178,21 +185,30 @@ class EchoBottleView extends ItemView {
 
   updateAudioButtonUI() {
     if (!this.audioBtnEl) return;
-    if (this.audioEnabled) {
-      this.audioBtnEl.textContent = "🔊 Audio";
+    if (this.audioPlaying && this.audioEnabled) {
+      this.audioBtnEl.textContent = "🔊";
+      this.audioBtnEl.title = "Echo speaking (tap to mute)";
+      this.audioBtnEl.style.borderColor = "rgba(92, 225, 230, 0.72)";
+      this.audioBtnEl.style.background = "rgba(92, 225, 230, 0.20)";
+      this.audioBtnEl.style.color = "#5ce1e6";
+    } else if (this.audioEnabled) {
+      this.audioBtnEl.textContent = "🔊";
+      this.audioBtnEl.title = "Echo audio live (tap to mute)";
       this.audioBtnEl.style.borderColor = "rgba(163, 255, 71, 0.55)";
       this.audioBtnEl.style.background = "rgba(163, 255, 71, 0.14)";
       this.audioBtnEl.style.color = "#a3ff47";
     } else if (this._pendingWakeAudio) {
-      this.audioBtnEl.textContent = "🔊 Tap to wake";
-      this.audioBtnEl.style.borderColor = "rgba(255, 209, 102, 0.60)";
-      this.audioBtnEl.style.background = "rgba(255, 209, 102, 0.16)";
+      this.audioBtnEl.textContent = "🔇";
+      this.audioBtnEl.title = "Tap to wake Echo audio";
+      this.audioBtnEl.style.borderColor = "rgba(255, 209, 102, 0.55)";
+      this.audioBtnEl.style.background = "rgba(255, 209, 102, 0.14)";
       this.audioBtnEl.style.color = "#ffd166";
     } else {
-      this.audioBtnEl.textContent = "🔇 Audio";
-      this.audioBtnEl.style.borderColor = "rgba(255, 255, 255, 0.16)";
-      this.audioBtnEl.style.background = "rgba(255, 255, 255, 0.06)";
-      this.audioBtnEl.style.color = "#e2e8f0";
+      this.audioBtnEl.textContent = "🔇";
+      this.audioBtnEl.title = "Enable Echo WebAudio playback";
+      this.audioBtnEl.style.borderColor = "rgba(255, 255, 255, 0.14)";
+      this.audioBtnEl.style.background = "rgba(255, 255, 255, 0.05)";
+      this.audioBtnEl.style.color = "#94a3b8";
     }
   }
 
@@ -260,23 +276,23 @@ class EchoBottleView extends ItemView {
     }
     this.postAudioLease({ claim: true, playing: false, muted: false });
     this.reconnectBottleStream();
-    this.setReplyStatus(this._lastReplyText || "🔊 Audio armed", false);
+    if (this._lastReplyText) {
+      this.setReplyStatus(this._lastReplyText, false);
+    }
   }
 
   updateReplayButtonUI() {
+    this.updateAudioButtonUI();
     if (!this.replayBtnEl) return;
     if (this.audioPlaying) {
+      this.replayBtnEl.style.display = "inline-flex";
       this.replayBtnEl.textContent = "⏸";
       this.replayBtnEl.title = "Pause Echo audio";
-      this.replayBtnEl.style.opacity = "1";
       this.replayBtnEl.style.borderColor = "rgba(255, 79, 163, 0.55)";
+      this.replayBtnEl.style.background = "rgba(255, 79, 163, 0.14)";
       this.replayBtnEl.style.color = "#ff4fa3";
     } else {
-      this.replayBtnEl.textContent = "▶";
-      this.replayBtnEl.title = "Replay last Echo audio clip";
-      this.replayBtnEl.style.opacity = this._lastAudioUrl ? "1" : "0.45";
-      this.replayBtnEl.style.borderColor = "rgba(255, 255, 255, 0.16)";
-      this.replayBtnEl.style.color = "#e2e8f0";
+      this.replayBtnEl.style.display = "none";
     }
   }
 
@@ -420,7 +436,7 @@ class EchoBottleView extends ItemView {
         await this.plugin.saveSettings();
       }
       await this.postAudioLease({ claim: false, playing: false, muted: true });
-      this.setReplyStatus(this._lastReplyText || "🔇 Audio off — tap 🔇 Audio", !this._lastReplyText);
+      this.setReplyStatus(this._lastReplyText || "", false);
     }
   }
 
@@ -521,7 +537,7 @@ class EchoBottleView extends ItemView {
       if (this._lastReplyText) {
         this.setReplyStatus(this._lastReplyText, false);
       } else {
-        this.setReplyStatus("🔊 Audio armed", false);
+        this.setReplyStatus("", false);
       }
       return;
     }
@@ -788,87 +804,67 @@ class EchoBottleView extends ItemView {
     fbAudio.style.display = "none";
     this.fallbackAudioEl = fbAudio;
 
-    // 1. Top Toolbar (28px)
+    // 1. Whisper-thin minimalist 3-icon control strip (Obsidian's native header already titles the view)
     const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
-    toolbar.style.height = "28px";
-    toolbar.style.minHeight = "28px";
+    toolbar.style.height = "24px";
+    toolbar.style.minHeight = "24px";
     toolbar.style.display = "flex";
     toolbar.style.alignItems = "center";
-    toolbar.style.justifyContent = "space-between";
+    toolbar.style.justifyContent = "flex-end";
     toolbar.style.padding = "0 6px";
     toolbar.style.gap = "4px";
-    toolbar.style.background = "#0f151e";
-    toolbar.style.borderBottom = "1px solid rgba(255, 255, 255, 0.08)";
+    toolbar.style.background = "#0b1016";
+    toolbar.style.borderBottom = "1px solid rgba(255, 255, 255, 0.05)";
     toolbar.style.flexShrink = "0";
 
-    const titleEl = toolbar.createSpan({ text: "Echo Bottle" });
-    titleEl.style.fontSize = "11px";
-    titleEl.style.fontWeight = "600";
-    titleEl.style.color = "#cbd5e1";
-    titleEl.style.letterSpacing = "0.02em";
-    titleEl.style.whiteSpace = "nowrap";
-    titleEl.style.overflow = "hidden";
-    titleEl.style.textOverflow = "ellipsis";
-
-    const actions = toolbar.createDiv({ cls: "echo-bottle-actions" });
-    actions.style.display = "flex";
-    actions.style.alignItems = "center";
-    actions.style.gap = "3px";
-    actions.style.flexShrink = "0";
-
-    const makePill = (label, title, onClick) => {
-      const btn = actions.createEl("button", { text: label, attr: { type: "button", title } });
-      btn.style.height = "20px";
+    const makeIconBtn = (label, title, onClick) => {
+      const btn = toolbar.createEl("button", { text: label, attr: { type: "button", title } });
+      btn.style.height = "19px";
+      btn.style.minWidth = "24px";
       btn.style.padding = "0 6px";
-      btn.style.fontSize = "10px";
-      btn.style.lineHeight = "18px";
+      btn.style.display = "inline-flex";
+      btn.style.alignItems = "center";
+      btn.style.justifyContent = "center";
+      btn.style.fontSize = "11px";
+      btn.style.lineHeight = "1";
       btn.style.borderRadius = "999px";
-      btn.style.border = "1px solid rgba(255, 255, 255, 0.16)";
-      btn.style.background = "rgba(255, 255, 255, 0.06)";
-      btn.style.color = "#e2e8f0";
+      btn.style.border = "1px solid rgba(255, 255, 255, 0.14)";
+      btn.style.background = "rgba(255, 255, 255, 0.05)";
+      btn.style.color = "#cbd5e1";
       btn.style.cursor = "pointer";
       btn.style.boxShadow = "none";
       btn.addEventListener("click", onClick);
       return btn;
     };
 
-    this.audioBtnEl = makePill("🔇 Audio", "Toggle foreground Echo WebAudio playback", () => {
+    // Auto-shown 1-tap Pause button only while Echo is actively speaking
+    this.replayBtnEl = makeIconBtn("⏸", "Pause Echo audio", () => {
+      this.togglePlayPauseOrReplay();
+    });
+    this.replayBtnEl.style.display = "none";
+
+    // 1) Audio toggle (🔊 / 🔇)
+    this.audioBtnEl = makeIconBtn("🔇", "Toggle foreground Echo WebAudio playback", () => {
       this.toggleAudio();
     });
     this.updateAudioButtonUI();
 
-    this.replayBtnEl = makePill("▶", "Pause / replay Echo audio", () => {
-      this.togglePlayPauseOrReplay();
-    });
-    this.updateReplayButtonUI();
-
-    this.styleBtnEl = makePill("⣿", "Toggle Braille Phosphor CRT mode", () => {
+    // 2) Braille / Art toggle (⣿)
+    this.styleBtnEl = makeIconBtn("⣿", "Toggle Braille Phosphor CRT mode", () => {
       this.toggleBottleStyle();
     });
     this.updateStyleButtonUI();
 
-    makePill(">_", "Open Echo Terminal (libghostty PTY)", () => {
+    // 3) Terminal swap (>_)
+    makeIconBtn(">_", "Open Echo Terminal (libghostty PTY)", () => {
       this.plugin.activateTerminalView();
     });
 
-    makePill("📍 Sync", "Push active note & selection to Echo", async () => {
-      this.plugin.pushContextToBottle(null);
-      await this.plugin.sendActiveFocus({ manual: true, requireSelection: false });
-    });
-
-    makePill("🩷 Boop", "Boop Echo in the Bottle", async () => {
-      await this.triggerBoop();
-    });
-
-    makePill("↻", "Reload Echo Bottle", () => {
-      this.reloadIframe();
-    });
-
-    // 2. Echo Bottle Stage iframe
+    // 2. Full-bleed Echo Bottle Stage iframe
     const iframeUrl = this.buildIframeUrl();
     if (!iframeUrl) {
       const empty = container.createDiv({
-        text: "Set Endpoint URL in Echo Focus Sender settings, then tap ↻.",
+        text: "Set Endpoint URL in Echo Focus Sender settings, then run Echo: Reload Echo Bottle.",
       });
       empty.style.padding = "16px";
       empty.style.fontSize = "12px";
@@ -898,20 +894,19 @@ class EchoBottleView extends ItemView {
       this.iframeEl = iframe;
     }
 
-    // 3. Live Reply Strip (compact 2-3 line scrollable box)
+    // 3. Live Reply Strip (hidden until Echo thinks or replies — zero idle nag)
     const replyStrip = container.createDiv({
       cls: "echo-bottle-reply-strip",
-      text: this._pendingWakeAudio ? "🔊 Tap anywhere to wake Echo audio" : "🔇 Audio off — tap 🔇 Audio",
     });
+    replyStrip.style.display = "none";
     replyStrip.style.maxHeight = "64px";
-    replyStrip.style.minHeight = "34px";
     replyStrip.style.overflowY = "auto";
-    replyStrip.style.padding = "6px 8px";
+    replyStrip.style.padding = "5px 8px";
     replyStrip.style.fontSize = "11px";
     replyStrip.style.lineHeight = "1.35";
     replyStrip.style.background = "#0d131c";
-    replyStrip.style.borderTop = "1px solid rgba(255, 255, 255, 0.08)";
-    replyStrip.style.color = "#94a3b8";
+    replyStrip.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
+    replyStrip.style.color = "#e2e8f0";
     replyStrip.style.flexShrink = "0";
     replyStrip.style.wordBreak = "break-word";
     replyStrip.style.cursor = "pointer";
@@ -934,71 +929,13 @@ class EchoBottleView extends ItemView {
     };
     window.addEventListener("message", this._onWindowMessage);
 
-    // 4. 3 Zero-Typing Quick-Action Chips
-    const chipsRow = container.createDiv({ cls: "echo-bottle-chips" });
-    chipsRow.style.display = "flex";
-    chipsRow.style.alignItems = "center";
-    chipsRow.style.gap = "4px";
-    chipsRow.style.padding = "4px 6px";
-    chipsRow.style.background = "#0f151e";
-    chipsRow.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
-    chipsRow.style.flexShrink = "0";
-
-    const makeChip = (label, title, onClick) => {
-      const chip = chipsRow.createEl("button", { text: label, attr: { type: "button", title } });
-      chip.style.flex = "1";
-      chip.style.height = "22px";
-      chip.style.padding = "0 6px";
-      chip.style.fontSize = "10px";
-      chip.style.lineHeight = "20px";
-      chip.style.borderRadius = "999px";
-      chip.style.border = "1px solid rgba(255, 255, 255, 0.14)";
-      chip.style.background = "rgba(255, 255, 255, 0.05)";
-      chip.style.color = "#cbd5e1";
-      chip.style.cursor = "pointer";
-      chip.style.whiteSpace = "nowrap";
-      chip.style.overflow = "hidden";
-      chip.style.textOverflow = "ellipsis";
-      chip.style.boxShadow = "none";
-      chip.addEventListener("click", onClick);
-      return chip;
-    };
-
-    const currentFilePath = () => {
-      const f = this.plugin.app.workspace.getActiveFile() || this.plugin._lastKnownFile;
-      return f ? f.path : "current note";
-    };
-
-    makeChip("👀 Look Here", "Send active note, heading & selection to Echo", async () => {
-      const focus = this.plugin.buildFocusPayload(null);
-      const headingPart = focus && focus.heading ? ` (heading: ${focus.heading})` : "";
-      await this.sendToEcho(`Look at this note/selection${headingPart}`, { includeSelection: true });
-    });
-
-    makeChip("✏️ @E:", "Ask Echo to answer @E: margin notes in this file", async () => {
-      await this.sendToEcho(`Answer my @E: margin notes in ${currentFilePath()}`, {
-        includeSelection: false,
-      });
-    });
-
-    makeChip("🩷 Canvas", "Ask Echo to check latest pink-ink strokes", async () => {
-      await this.sendToEcho(`Check my latest pink-ink strokes on ${currentFilePath()}`, {
-        includeSelection: false,
-      });
-    });
-
-    // 5. Inline Mini-Composer docked at bottom (clears Obsidian mobile floating bar)
-    const isCoarsePointer =
-      Platform.isMobile ||
-      (typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(pointer: coarse)").matches);
+    // 4. Slim Inline Mini-Composer docked flush at bottom (no 56px gap over Obsidian footer)
     const composer = container.createDiv({ cls: "echo-bottle-composer" });
     composer.style.display = "flex";
     composer.style.alignItems = "center";
     composer.style.gap = "4px";
-    composer.style.padding = isCoarsePointer ? "5px 6px 56px" : "5px 6px 6px";
-    composer.style.background = "#0f151e";
+    composer.style.padding = "5px 6px 6px";
+    composer.style.background = "#0b1016";
     composer.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
     composer.style.flexShrink = "0";
 
@@ -1258,6 +1195,61 @@ class EchoFocusSenderPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "echo-look-here",
+      name: "Echo: Look Here (send active note & cursor)",
+      callback: async () => {
+        const focus = this.buildFocusPayload(null);
+        const headingPart = focus && focus.heading ? ` (heading: ${focus.heading})` : "";
+        await this.sendPromptToEcho(`Look at this note/selection${headingPart}`, { includeSelection: true });
+      },
+    });
+
+    this.addCommand({
+      id: "echo-send-at-e",
+      name: "Echo: Send @E: note/selection",
+      callback: async () => {
+        const f = this.app.workspace.getActiveFile() || this._lastKnownFile;
+        const path = f ? f.path : "current note";
+        await this.sendPromptToEcho(`Answer my @E: margin notes in ${path}`, { includeSelection: true });
+      },
+    });
+
+    this.addCommand({
+      id: "echo-check-pink-ink",
+      name: "Echo: Check Pink Ink on Canvas",
+      callback: async () => {
+        const f = this.app.workspace.getActiveFile() || this._lastKnownFile;
+        const path = f ? f.path : "current note";
+        await this.sendPromptToEcho(`Check my latest pink-ink strokes on ${path}`, { includeSelection: false });
+      },
+    });
+
+    this.addCommand({
+      id: "echo-boop",
+      name: "Echo: Boop",
+      callback: async () => {
+        await this.triggerBoop();
+      },
+    });
+
+    this.addCommand({
+      id: "echo-sync-focus",
+      name: "Echo: Sync Focus Now",
+      callback: async () => {
+        this.pushContextToBottle(null);
+        await this.sendActiveFocus({ manual: true, requireSelection: false, force: true });
+      },
+    });
+
+    this.addCommand({
+      id: "echo-reload-bottle",
+      name: "Echo: Reload Echo Bottle",
+      callback: () => {
+        this.reloadBottleViews();
+      },
+    });
+
     this.addSettingTab(new EchoFocusSettingTab(this.app, this));
     this.reconnectNavigationStream();
   }
@@ -1350,6 +1342,84 @@ class EchoFocusSenderPlugin extends Plugin {
       is_excalidraw: isExcalidraw,
       bottle_side: "right",
     };
+  }
+
+  reloadBottleViews() {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+    if (!leaves || !leaves.length) {
+      new Notice("Echo Bottle is not open");
+      return;
+    }
+    for (const leaf of leaves) {
+      if (leaf && leaf.view && typeof leaf.view.reloadIframe === "function") {
+        leaf.view.reloadIframe();
+      }
+    }
+  }
+
+  async sendPromptToEcho(rawText, { includeSelection = true } = {}) {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+    if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.sendToEcho === "function") {
+      await leaves[0].view.sendToEcho(rawText, { includeSelection });
+      return;
+    }
+    const msg = (rawText || "").trim();
+    if (!msg) return;
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return;
+    }
+    const focusPayload = this.buildFocusPayload(null);
+    await this.sendActiveFocus({ manual: false, requireSelection: false, force: true });
+    const fileLabel =
+      (focusPayload && focusPayload.path) ||
+      (this._lastKnownFile && this._lastKnownFile.path) ||
+      "Obsidian";
+    let outbound = `[Obsidian: ${fileLabel}] ${msg}`;
+    if (includeSelection && focusPayload && focusPayload.selection_preview) {
+      const sel = focusPayload.selection_preview.slice(0, 400);
+      outbound += `\nSelection: "${sel}"`;
+    }
+    try {
+      await requestUrl({
+        url: `${base}/api/send`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({
+          text: outbound,
+          device: this.getDeviceLabel(),
+        }),
+        throw: true,
+      });
+      new Notice("Sent to Echo ✓");
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      new Notice(`Echo send failed: ${detail}`);
+    }
+  }
+
+  async triggerBoop() {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return;
+    }
+    try {
+      await requestUrl({
+        url: `${base}/v1/input/pencil`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({
+          action: "boop",
+          device: this.getDeviceLabel(),
+          pressure: 0.9,
+        }),
+        throw: false,
+      });
+    } catch (_) {
+      // fail open offline
+    }
   }
 
   pushContextToBottle(explicitFile = null) {

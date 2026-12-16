@@ -1,9 +1,9 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "minAppVersion": "1.5.0",
-  "description": "Full in-Obsidian Echo companion: live focus streaming, Navi Fairy cues, Echo Bottle sidebar with mini-composer, quick chips, reply strip, and foreground voice audio.",
+  "description": "Minimalist in-Obsidian Echo companion: full-bleed Echo Bottle sidebar, libghostty Terminal, live focus streaming, Navi Fairy cues, Command Palette actions, and foreground voice audio.",
   "author": "Echo & Johnny Cache",
   "authorUrl": "https://github.com/globo-gobo-99/obsidian-focus-sender",
   "isDesktopOnly": false
