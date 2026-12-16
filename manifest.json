@@ -1,7 +1,7 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "minAppVersion": "1.5.0",
   "description": "Full in-Obsidian Echo companion: live focus streaming, Navi Fairy cues, Echo Bottle sidebar with mini-composer, quick chips, reply strip, and foreground voice audio.",
   "author": "Echo & Johnny Cache",

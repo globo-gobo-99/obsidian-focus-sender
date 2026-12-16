@@ -13,6 +13,7 @@ const {
 } = require("obsidian");
 
 const VIEW_TYPE_ECHO_BOTTLE = "echo-bottle-view";
+const VIEW_TYPE_ECHO_TERMINAL = "echo-terminal-view";
 
 const DEFAULT_SETTINGS = {
   endpointUrl: "http://127.0.0.1:8765",
@@ -846,6 +847,10 @@ class EchoBottleView extends ItemView {
     });
     this.updateStyleButtonUI();
 
+    makePill(">_", "Open Echo Terminal (libghostty PTY)", () => {
+      this.plugin.activateTerminalView();
+    });
+
     makePill("📍 Sync", "Push active note & selection to Echo", async () => {
       this.plugin.pushContextToBottle(null);
       await this.plugin.sendActiveFocus({ manual: true, requireSelection: false });
@@ -1088,6 +1093,88 @@ class EchoBottleView extends ItemView {
   }
 }
 
+class EchoTerminalView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.iframeEl = null;
+    this.currentTarget = "gremlin";
+  }
+
+  getViewType() {
+    return VIEW_TYPE_ECHO_TERMINAL;
+  }
+
+  getDisplayText() {
+    return "Echo Terminal";
+  }
+
+  getIcon() {
+    return "terminal";
+  }
+
+  buildIframeUrl(target = this.currentTarget || "gremlin") {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return "";
+    return `${base}/term?target=${encodeURIComponent(target)}`;
+  }
+
+  setTarget(target) {
+    if (!target) return;
+    this.currentTarget = target;
+    if (this.iframeEl && this.iframeEl.contentWindow) {
+      try {
+        this.iframeEl.contentWindow.postMessage({ type: "set_target", target }, "*");
+      } catch (_) {
+        // ignore postMessage errors
+      }
+    }
+  }
+
+  async onOpen() {
+    const container = this.contentEl;
+    container.empty();
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    container.style.height = "100%";
+    container.style.padding = "0";
+    container.style.margin = "0";
+    container.style.overflow = "hidden";
+    container.style.background = "#050a0c";
+
+    const iframeUrl = this.buildIframeUrl("gremlin");
+    if (!iframeUrl) {
+      const empty = container.createDiv({
+        text: "Set Endpoint URL in Echo Focus Sender settings, then reopen Echo Terminal.",
+      });
+      empty.style.padding = "16px";
+      empty.style.fontSize = "12px";
+      empty.style.color = "#94a3b8";
+      empty.style.flex = "1";
+      this.iframeEl = null;
+      return;
+    }
+
+    const iframe = container.createEl("iframe", {
+      attr: {
+        src: iframeUrl,
+        allow: "clipboard-read; clipboard-write",
+      },
+    });
+    iframe.style.border = "none";
+    iframe.style.width = "100%";
+    iframe.style.flex = "1";
+    iframe.style.minHeight = "160px";
+    iframe.style.background = "#050a0c";
+    iframe.style.display = "block";
+    this.iframeEl = iframe;
+  }
+
+  async onClose() {
+    this.iframeEl = null;
+  }
+}
+
 class EchoFocusSenderPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
@@ -1102,9 +1189,14 @@ class EchoFocusSenderPlugin extends Plugin {
     this._bottlePushTimer = null;
 
     this.registerView(VIEW_TYPE_ECHO_BOTTLE, (leaf) => new EchoBottleView(leaf, this));
+    this.registerView(VIEW_TYPE_ECHO_TERMINAL, (leaf) => new EchoTerminalView(leaf, this));
 
     this.addRibbonIcon("sparkles", "Open Echo Bottle", () => {
       this.activateBottleView();
+    });
+
+    this.addRibbonIcon("terminal", "Open Echo Terminal", () => {
+      this.activateTerminalView();
     });
 
     this.registerEvent(
@@ -1139,6 +1231,14 @@ class EchoFocusSenderPlugin extends Plugin {
       name: "Open Echo Bottle (Sidebar)",
       callback: async () => {
         await this.activateBottleView();
+      },
+    });
+
+    this.addCommand({
+      id: "open-echo-terminal",
+      name: "Open Echo Terminal (libghostty PTY)",
+      callback: async () => {
+        await this.activateTerminalView();
       },
     });
 
@@ -1185,6 +1285,20 @@ class EchoFocusSenderPlugin extends Plugin {
     }
     workspace.revealLeaf(leaf);
     this.pushContextToBottle(null);
+  }
+
+  async activateTerminalView(target = null) {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_TERMINAL)[0] || null;
+    if (!leaf) {
+      leaf = workspace.getRightLeaf(false);
+      if (!leaf) return;
+      await leaf.setViewState({ type: VIEW_TYPE_ECHO_TERMINAL, active: true });
+    }
+    workspace.revealLeaf(leaf);
+    if (target && leaf.view && typeof leaf.view.setTarget === "function") {
+      leaf.view.setTarget(target);
+    }
   }
 
   scheduleBottleContextPush() {
