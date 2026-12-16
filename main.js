@@ -26,7 +26,15 @@ const DEFAULT_SETTINGS = {
   bottleViewMode: "crt",
   bottleAudio: false,
   autoPeekAccessory: false,
+  accessoryHeight: 148,
+  hideSidebarFooter: true,
 };
+
+function clampAccessoryHeight(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 148;
+  return Math.max(90, Math.min(340, Math.round(n)));
+}
 
 function createSilentWavUrl() {
   const sampleRate = 8000;
@@ -81,6 +89,7 @@ class EchoBottleView extends ItemView {
     this.plugin = plugin;
     this.stageHostEl = null;
     this.iframeEl = null;
+    this.accessoryDividerEl = null;
     this.accessoryDrawerEl = null;
     this.accessoryIframeEl = null;
     this.accessoryOpen = false;
@@ -255,6 +264,12 @@ class EchoBottleView extends ItemView {
     }
   }
 
+  getAccessoryHeight() {
+    return clampAccessoryHeight(
+      this.plugin && this.plugin.settings ? this.plugin.settings.accessoryHeight : 148
+    );
+  }
+
   setAccessoryOpen(open, { pinned = null } = {}) {
     if (pinned !== null) {
       this._accessoryPinned = Boolean(pinned);
@@ -271,8 +286,11 @@ class EchoBottleView extends ItemView {
         return;
       }
       this.accessoryOpen = true;
+      if (this.accessoryDividerEl) {
+        this.accessoryDividerEl.style.display = "flex";
+      }
       this.accessoryDrawerEl.style.display = "flex";
-      this.accessoryDrawerEl.style.height = "155px";
+      this.accessoryDrawerEl.style.height = `${this.getAccessoryHeight()}px`;
       if (!this.accessoryIframeEl) {
         this.accessoryDrawerEl.empty();
         const iframe = this.accessoryDrawerEl.createEl("iframe", {
@@ -295,6 +313,9 @@ class EchoBottleView extends ItemView {
       this._accessoryPinned = false;
       this.unmountAccessoryIframe();
       this.accessoryDrawerEl.empty();
+      if (this.accessoryDividerEl) {
+        this.accessoryDividerEl.style.display = "none";
+      }
       this.accessoryDrawerEl.style.display = "none";
       this.accessoryDrawerEl.style.height = "0";
     }
@@ -337,6 +358,8 @@ class EchoBottleView extends ItemView {
       }
     }
     this.reconnectBottleStream();
+    this.plugin.syncSidebarFooterClass();
+    window.requestAnimationFrame(() => this.plugin.syncSidebarFooterClass());
   }
 
   postContext(payload) {
@@ -1105,14 +1128,110 @@ class EchoBottleView extends ItemView {
     };
     window.addEventListener("message", this._onWindowMessage);
 
-    // 4. Collapsible <accessory> Drawer (collapsed by default; iframe unmounted when closed)
+    // 4. Touch-friendly Draggable Divider + Collapsible <accessory> Drawer
+    const accessoryDivider = container.createDiv({ cls: "echo-bottle-accessory-divider" });
+    accessoryDivider.style.display = "none";
+    accessoryDivider.style.height = "12px";
+    accessoryDivider.style.minHeight = "12px";
+    accessoryDivider.style.width = "100%";
+    accessoryDivider.style.flexShrink = "0";
+    accessoryDivider.style.alignItems = "center";
+    accessoryDivider.style.justifyContent = "center";
+    accessoryDivider.style.cursor = "row-resize";
+    accessoryDivider.style.touchAction = "none";
+    accessoryDivider.style.userSelect = "none";
+    accessoryDivider.style.background = "#0b1016";
+    accessoryDivider.style.borderTop = "1px solid rgba(255, 255, 255, 0.08)";
+    accessoryDivider.title = "Drag to resize <accessory> panel";
+
+    const dividerPill = accessoryDivider.createDiv({ cls: "echo-bottle-accessory-pill" });
+    dividerPill.style.width = "36px";
+    dividerPill.style.height = "3px";
+    dividerPill.style.borderRadius = "999px";
+    dividerPill.style.background = "rgba(148, 163, 184, 0.45)";
+    dividerPill.style.pointerEvents = "none";
+    dividerPill.style.transition = "background 120ms ease";
+    this.accessoryDividerEl = accessoryDivider;
+
+    let draggingDivider = false;
+    let dragStartY = 0;
+    let dragStartH = 148;
+    let dragCurrentH = 148;
+    let dragRafId = null;
+
+    const setIframePointerEvents = (value) => {
+      if (this.iframeEl) this.iframeEl.style.pointerEvents = value;
+      if (this.accessoryIframeEl) this.accessoryIframeEl.style.pointerEvents = value;
+    };
+
+    const applyDraggedHeight = (h) => {
+      dragCurrentH = clampAccessoryHeight(h);
+      if (this.accessoryDrawerEl) {
+        this.accessoryDrawerEl.style.height = `${dragCurrentH}px`;
+      }
+    };
+
+    accessoryDivider.addEventListener("pointerdown", (ev) => {
+      if (!this.accessoryOpen || !this.accessoryDrawerEl) return;
+      ev.preventDefault();
+      draggingDivider = true;
+      dragStartY = ev.clientY;
+      const rect = this.accessoryDrawerEl.getBoundingClientRect();
+      dragStartH = rect && rect.height ? rect.height : this.getAccessoryHeight();
+      dragCurrentH = clampAccessoryHeight(dragStartH);
+      dividerPill.style.background = "#5ce1e6";
+      setIframePointerEvents("none");
+      try {
+        accessoryDivider.setPointerCapture(ev.pointerId);
+      } catch (_) {
+        // ignore capture errors
+      }
+    });
+
+    accessoryDivider.addEventListener("pointermove", (ev) => {
+      if (!draggingDivider) return;
+      ev.preventDefault();
+      dragCurrentH = clampAccessoryHeight(dragStartH + (dragStartY - ev.clientY));
+      if (dragRafId === null) {
+        dragRafId = window.requestAnimationFrame(() => {
+          dragRafId = null;
+          applyDraggedHeight(dragCurrentH);
+        });
+      }
+    });
+
+    const finishDividerDrag = (ev) => {
+      if (!draggingDivider) return;
+      draggingDivider = false;
+      if (dragRafId !== null) {
+        window.cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+      applyDraggedHeight(dragCurrentH);
+      dividerPill.style.background = "rgba(148, 163, 184, 0.45)";
+      setIframePointerEvents("");
+      try {
+        if (ev && typeof ev.pointerId === "number") {
+          accessoryDivider.releasePointerCapture(ev.pointerId);
+        }
+      } catch (_) {
+        // ignore release errors
+      }
+      if (this.plugin && this.plugin.settings) {
+        this.plugin.settings.accessoryHeight = dragCurrentH;
+        this.plugin.saveSettings().catch(() => {});
+      }
+    };
+
+    accessoryDivider.addEventListener("pointerup", finishDividerDrag);
+    accessoryDivider.addEventListener("pointercancel", finishDividerDrag);
+
     const accessoryDrawer = container.createDiv({ cls: "echo-bottle-accessory-drawer" });
     accessoryDrawer.style.display = "none";
     accessoryDrawer.style.height = "0";
     accessoryDrawer.style.flexShrink = "0";
     accessoryDrawer.style.flexDirection = "column";
     accessoryDrawer.style.width = "100%";
-    accessoryDrawer.style.borderTop = "1px solid #1f2b33";
     accessoryDrawer.style.background = "#050a0c";
     accessoryDrawer.style.overflow = "hidden";
     this.accessoryDrawerEl = accessoryDrawer;
@@ -1177,6 +1296,8 @@ class EchoBottleView extends ItemView {
     });
 
     this.reconnectBottleStream();
+    this.plugin.syncSidebarFooterClass();
+    window.requestAnimationFrame(() => this.plugin.syncSidebarFooterClass());
   }
 
   async onClose() {
@@ -1214,6 +1335,7 @@ class EchoBottleView extends ItemView {
     this.unmountAccessoryIframe();
     this.unmountMainIframe();
     this.stageHostEl = null;
+    this.accessoryDividerEl = null;
     this.accessoryDrawerEl = null;
     this.accessoryOpen = false;
     this._accessoryPinned = false;
@@ -1224,6 +1346,8 @@ class EchoBottleView extends ItemView {
     this.accessoryBtnEl = null;
     this.replyStripEl = null;
     this.inputEl = null;
+    this.plugin.syncSidebarFooterClass();
+    window.setTimeout(() => this.plugin.syncSidebarFooterClass(), 0);
   }
 }
 
@@ -1347,6 +1471,13 @@ class EchoFocusSenderPlugin extends Plugin {
       this.app.workspace.on("active-leaf-change", () => {
         this.schedulePassiveSend(null);
         this.pushContextToBottle(null);
+        this.syncSidebarFooterClass();
+      })
+    );
+
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        this.syncSidebarFooterClass();
       })
     );
 
@@ -1456,7 +1587,66 @@ class EchoFocusSenderPlugin extends Plugin {
     });
 
     this.addSettingTab(new EchoFocusSettingTab(this.app, this));
+    this.ensureStyleElement();
+    this.app.workspace.onLayoutReady(() => {
+      this.syncSidebarFooterClass();
+    });
+    this.syncSidebarFooterClass();
     this.reconnectNavigationStream();
+  }
+
+  ensureStyleElement() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("echo-focus-sender-style")) return;
+    const style = document.createElement("style");
+    style.id = "echo-focus-sender-style";
+    style.textContent = [
+      "body.echo-hide-right-footer .workspace-drawer.mod-right .workspace-drawer-footer,",
+      "body.echo-hide-right-footer .workspace-drawer.mod-right .status-bar,",
+      "body.echo-hide-right-footer .workspace-drawer.mod-right .mobile-toolbar {",
+      "  display: none !important;",
+      "}",
+    ].join("\n");
+    document.head.appendChild(style);
+  }
+
+  removeStyleElement() {
+    if (typeof document === "undefined") return;
+    document.body.classList.remove("echo-hide-right-footer");
+    const el = document.getElementById("echo-focus-sender-style");
+    if (el) el.remove();
+  }
+
+  isBottleVisibleInRightSidebar() {
+    if (!this.app || !this.app.workspace) return false;
+    const { workspace } = this.app;
+    const rightSplit = workspace.rightSplit;
+    if (rightSplit && rightSplit.collapsed) return false;
+    const leaves = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+    if (!leaves || !leaves.length) return false;
+    for (const leaf of leaves) {
+      if (!leaf || !leaf.view || !leaf.view.containerEl) continue;
+      const el = leaf.view.containerEl;
+      const inRight =
+        (typeof leaf.getRoot === "function" && rightSplit && leaf.getRoot() === rightSplit) ||
+        Boolean(el.closest && el.closest(".workspace-drawer.mod-right, .workspace-split.mod-right-split"));
+      if (!inRight) continue;
+      const shown =
+        typeof el.isShown === "function"
+          ? el.isShown()
+          : el.offsetParent !== null && window.getComputedStyle(el).display !== "none";
+      if (shown) return true;
+    }
+    return false;
+  }
+
+  syncSidebarFooterClass() {
+    if (typeof document === "undefined") return;
+    this.ensureStyleElement();
+    const shouldHide =
+      Boolean(this.settings && this.settings.hideSidebarFooter) &&
+      this.isBottleVisibleInRightSidebar();
+    document.body.classList.toggle("echo-hide-right-footer", shouldHide);
   }
 
   onunload() {
@@ -1470,6 +1660,7 @@ class EchoFocusSenderPlugin extends Plugin {
     }
     this.clearActiveNavNotice(null);
     this.closeNavigationStream();
+    this.removeStyleElement();
   }
 
   async activateBottleView() {
@@ -2081,6 +2272,17 @@ class EchoFocusSettingTab extends PluginSettingTab {
         toggle.setValue(Boolean(this.plugin.settings.autoPeekAccessory)).onChange(async (value) => {
           this.plugin.settings.autoPeekAccessory = value;
           await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Hide Obsidian right-sidebar footer while Echo is active")
+      .setDesc("Reclaim vertical space in the mobile right sidebar by hiding its bottom word-count/sync bar while Echo Bottle is visible")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.hideSidebarFooter !== false).onChange(async (value) => {
+          this.plugin.settings.hideSidebarFooter = value;
+          await this.plugin.saveSettings();
+          this.plugin.syncSidebarFooterClass();
         })
       );
 
