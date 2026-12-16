@@ -22,7 +22,35 @@ const DEFAULT_SETTINGS = {
   receiveNavigationEnabled: true,
   autoJumpEnabled: false,
   bottleStyle: "hd",
+  bottleAudio: false,
 };
+
+function createSilentWavUrl() {
+  const sampleRate = 8000;
+  const numSamples = sampleRate; // 1 second
+  const buffer = new ArrayBuffer(44 + numSamples);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, "data");
+  view.setUint32(40, numSamples, true);
+  new Uint8Array(buffer, 44).fill(128);
+  return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+}
 
 const PASSIVE_DEBOUNCE_MS = 1500;
 const PASSIVE_DEDUPE_MS = 10000;
@@ -51,6 +79,8 @@ class EchoBottleView extends ItemView {
     this.iframeEl = null;
     this.audioCtx = null;
     this.fallbackAudioEl = null;
+    this._silentKeepAliveEl = null;
+    this._silentWavUrl = null;
     this._currentSourceNode = null;
     this._lastAudioUrl = null;
     this.audioBtnEl = null;
@@ -59,6 +89,7 @@ class EchoBottleView extends ItemView {
     this.replyStripEl = null;
     this.inputEl = null;
     this.audioEnabled = false;
+    this._pendingWakeAudio = Boolean(plugin && plugin.settings && plugin.settings.bottleAudio);
     this.audioQueue = [];
     this.audioPlaying = false;
     this._streamSource = null;
@@ -145,14 +176,89 @@ class EchoBottleView extends ItemView {
 
   updateAudioButtonUI() {
     if (!this.audioBtnEl) return;
-    this.audioBtnEl.textContent = this.audioEnabled ? "🔊 Audio" : "🔇 Audio";
-    this.audioBtnEl.style.borderColor = this.audioEnabled
-      ? "rgba(163, 255, 71, 0.55)"
-      : "rgba(255, 255, 255, 0.16)";
-    this.audioBtnEl.style.background = this.audioEnabled
-      ? "rgba(163, 255, 71, 0.14)"
-      : "rgba(255, 255, 255, 0.06)";
-    this.audioBtnEl.style.color = this.audioEnabled ? "#a3ff47" : "#e2e8f0";
+    if (this.audioEnabled) {
+      this.audioBtnEl.textContent = "🔊 Audio";
+      this.audioBtnEl.style.borderColor = "rgba(163, 255, 71, 0.55)";
+      this.audioBtnEl.style.background = "rgba(163, 255, 71, 0.14)";
+      this.audioBtnEl.style.color = "#a3ff47";
+    } else if (this._pendingWakeAudio) {
+      this.audioBtnEl.textContent = "🔊 Tap to wake";
+      this.audioBtnEl.style.borderColor = "rgba(255, 209, 102, 0.60)";
+      this.audioBtnEl.style.background = "rgba(255, 209, 102, 0.16)";
+      this.audioBtnEl.style.color = "#ffd166";
+    } else {
+      this.audioBtnEl.textContent = "🔇 Audio";
+      this.audioBtnEl.style.borderColor = "rgba(255, 255, 255, 0.16)";
+      this.audioBtnEl.style.background = "rgba(255, 255, 255, 0.06)";
+      this.audioBtnEl.style.color = "#e2e8f0";
+    }
+  }
+
+  startKeepAliveSync() {
+    try {
+      if (!this._silentKeepAliveEl) {
+        this._silentWavUrl = createSilentWavUrl();
+        const el = new Audio(this._silentWavUrl);
+        el.loop = true;
+        el.playsInline = true;
+        el.setAttribute("playsinline", "");
+        el.volume = 0.001;
+        this._silentKeepAliveEl = el;
+      }
+      const p = this._silentKeepAliveEl.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch (_) {
+      // ignore keep-alive errors
+    }
+    if (typeof navigator !== "undefined" && navigator.mediaSession) {
+      try {
+        if (typeof MediaMetadata !== "undefined") {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: "Echo · Echos Chamber",
+            artist: "Echo",
+          });
+        }
+        navigator.mediaSession.playbackState = "playing";
+      } catch (_) {
+        // ignore MediaSession errors
+      }
+    }
+  }
+
+  stopKeepAlive() {
+    if (this._silentKeepAliveEl) {
+      try {
+        this._silentKeepAliveEl.pause();
+      } catch (_) {
+        // ignore pause errors
+      }
+    }
+    if (typeof navigator !== "undefined" && navigator.mediaSession) {
+      try {
+        navigator.mediaSession.playbackState = "paused";
+      } catch (_) {
+        // ignore MediaSession errors
+      }
+    }
+  }
+
+  armAudioSync({ chime = true } = {}) {
+    this.audioEnabled = true;
+    this._pendingWakeAudio = false;
+    this.updateAudioButtonUI();
+    this.ensureAudioContextSync();
+    this.unlockFallbackAudioSync();
+    this.startKeepAliveSync();
+    if (chime) {
+      this.playUnlockChime();
+    }
+    if (!this.plugin.settings.bottleAudio) {
+      this.plugin.settings.bottleAudio = true;
+      this.plugin.saveSettings().catch(() => {});
+    }
+    this.postAudioLease({ claim: true, playing: false, muted: false });
+    this.reconnectBottleStream();
+    this.setReplyStatus(this._lastReplyText || "🔊 Audio armed", false);
   }
 
   updateReplayButtonUI() {
@@ -272,18 +378,18 @@ class EchoBottleView extends ItemView {
   }
 
   async toggleAudio() {
-    this.audioEnabled = !this.audioEnabled;
-    this.updateAudioButtonUI();
-    if (this.audioEnabled) {
-      // Synchronously unlock WebAudio + fallback <audio> + play audible chime inside click gesture
-      this.ensureAudioContextSync();
-      this.unlockFallbackAudioSync();
-      this.playUnlockChime();
-      await this.postAudioLease({ claim: true, playing: false, muted: false });
-      this.reconnectBottleStream();
-      this.setReplyStatus(this._lastReplyText || "🔊 Audio armed", false);
+    if (!this.audioEnabled) {
+      this.armAudioSync({ chime: true });
     } else {
+      this.audioEnabled = false;
+      this._pendingWakeAudio = false;
+      this.updateAudioButtonUI();
       this.stopAndClearAudio();
+      this.stopKeepAlive();
+      if (this.plugin.settings.bottleAudio) {
+        this.plugin.settings.bottleAudio = false;
+        await this.plugin.saveSettings();
+      }
       await this.postAudioLease({ claim: false, playing: false, muted: true });
       this.setReplyStatus(this._lastReplyText || "🔇 Audio off — tap 🔇 Audio", !this._lastReplyText);
     }
@@ -624,13 +730,23 @@ class EchoBottleView extends ItemView {
     container.style.overflow = "hidden";
     container.style.background = "#0b1016";
 
-    // Resume WebAudio synchronously on any user tap inside EchoBottleView
-    const resumeOnGesture = () => {
-      if (this.audioEnabled && this.audioCtx && this.audioCtx.state === "suspended") {
-        try {
-          this.audioCtx.resume();
-        } catch (_) {
-          // ignore resume errors
+    // Auto-wake persisted audio OR resume suspended WebAudio synchronously on any user tap
+    const resumeOnGesture = (ev) => {
+      if (this._pendingWakeAudio && !this.audioEnabled) {
+        if (ev && ev.target === this.audioBtnEl) return;
+        this.armAudioSync({ chime: true });
+        return;
+      }
+      if (this.audioEnabled) {
+        if (this.audioCtx && this.audioCtx.state === "suspended") {
+          try {
+            this.audioCtx.resume();
+          } catch (_) {
+            // ignore resume errors
+          }
+        }
+        if (this._silentKeepAliveEl && this._silentKeepAliveEl.paused) {
+          this.startKeepAliveSync();
         }
       }
     };
@@ -751,7 +867,7 @@ class EchoBottleView extends ItemView {
     // 3. Live Reply Strip (compact 2-3 line scrollable box)
     const replyStrip = container.createDiv({
       cls: "echo-bottle-reply-strip",
-      text: "🔇 Audio off — tap 🔇 Audio",
+      text: this._pendingWakeAudio ? "🔊 Tap anywhere to wake Echo audio" : "🔇 Audio off — tap 🔇 Audio",
     });
     replyStrip.style.maxHeight = "64px";
     replyStrip.style.minHeight = "34px";
@@ -819,12 +935,17 @@ class EchoBottleView extends ItemView {
       });
     });
 
-    // 5. Inline Mini-Composer docked at bottom
+    // 5. Inline Mini-Composer docked at bottom (clears Obsidian mobile floating bar)
+    const isCoarsePointer =
+      Platform.isMobile ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches);
     const composer = container.createDiv({ cls: "echo-bottle-composer" });
     composer.style.display = "flex";
     composer.style.alignItems = "center";
     composer.style.gap = "4px";
-    composer.style.padding = "5px 6px 6px";
+    composer.style.padding = isCoarsePointer ? "5px 6px 56px" : "5px 6px 6px";
     composer.style.background = "#0f151e";
     composer.style.borderTop = "1px solid rgba(255, 255, 255, 0.06)";
     composer.style.flexShrink = "0";
@@ -881,6 +1002,16 @@ class EchoBottleView extends ItemView {
 
   async onClose() {
     this.closeBottleStream();
+    this.stopKeepAlive();
+    if (this._silentWavUrl) {
+      try {
+        URL.revokeObjectURL(this._silentWavUrl);
+      } catch (_) {
+        // ignore revoke errors
+      }
+      this._silentWavUrl = null;
+    }
+    this._silentKeepAliveEl = null;
     if (this.audioEnabled) {
       this.audioEnabled = false;
       this.stopAndClearAudio();
