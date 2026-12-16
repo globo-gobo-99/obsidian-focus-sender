@@ -4,6 +4,7 @@
 const {
   ItemView,
   MarkdownView,
+  Modal,
   Notice,
   Platform,
   Plugin,
@@ -1663,6 +1664,30 @@ class EchoFocusSenderPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "echo-send-unified",
+      name: "Echo: Send to Echo (quick drop)",
+      callback: async () => {
+        await this.dropContextToEcho({ comment: null });
+      },
+    });
+
+    this.addCommand({
+      id: "echo-send-unified-comment",
+      name: "Echo: Send to Echo with Comment...",
+      callback: async () => {
+        await this.openDropWithCommentModal();
+      },
+    });
+
+    this.addCommand({
+      id: "echo-nudge-soft-turn",
+      name: "Echo: Nudge Echo (soft turn)",
+      callback: async () => {
+        await this.nudgeEcho();
+      },
+    });
+
+    this.addCommand({
       id: "echo-boop",
       name: "Echo: Boop",
       callback: async () => {
@@ -1987,6 +2012,184 @@ class EchoFocusSenderPlugin extends Plugin {
     } catch (err) {
       const detail = err && err.message ? err.message : String(err);
       new Notice(`Echo send failed: ${detail}`);
+    }
+  }
+
+  resolveOneHopLinks(text, sourcePath) {
+    const raw = String(text || "");
+    if (!raw) return [];
+    const linkRe = /!?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
+    const resolved = [];
+    const seen = new Set();
+    let match;
+    while ((match = linkRe.exec(raw)) !== null) {
+      const linkpath = (match[1] || "").trim();
+      if (!linkpath) continue;
+      const dest =
+        this.app && this.app.metadataCache && typeof this.app.metadataCache.getFirstLinkpathDest === "function"
+          ? this.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath || "")
+          : null;
+      if (dest && dest.path && !seen.has(dest.path)) {
+        seen.add(dest.path);
+        resolved.push(dest.path);
+        if (resolved.length >= 10) break;
+      }
+    }
+    return resolved;
+  }
+
+  async buildUnifiedDropPayload(comment = null) {
+    const file = this.app.workspace.getActiveFile() || this._lastKnownFile;
+    if (!file) return null;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    let line = null;
+    let cursorLine0 = 0;
+    let selection = null;
+
+    if (view && view.file && view.file.path === file.path && view.editor) {
+      const cursor = view.editor.getCursor();
+      if (cursor && typeof cursor.line === "number") {
+        cursorLine0 = cursor.line;
+        line = cursor.line + 1;
+      }
+      const rawSel = view.editor.getSelection() || "";
+      const trimmedSel = rawSel.trim();
+      if (trimmedSel) {
+        selection = trimmedSel.slice(0, 4000);
+      }
+    }
+
+    const heading = this.extractHeading(file, cursorLine0);
+    let resolvedLinks = [];
+    if (selection) {
+      resolvedLinks = this.resolveOneHopLinks(selection, file.path);
+    } else {
+      let bodyText = "";
+      try {
+        bodyText = await this.app.vault.cachedRead(file);
+      } catch (_) {
+        bodyText = "";
+      }
+      resolvedLinks = this.resolveOneHopLinks(bodyText, file.path);
+    }
+
+    const cleanComment = typeof comment === "string" ? comment.trim().slice(0, 2000) : "";
+    const payload = {
+      path: file.path,
+      heading: heading || null,
+      line,
+      resolved_links: resolvedLinks,
+      comment: cleanComment || null,
+      device: this.getDeviceLabel(),
+      ts: new Date().toISOString(),
+    };
+    if (selection) {
+      payload.selection = selection;
+    }
+    return payload;
+  }
+
+  async dropContextToEcho({ comment = null, prebuiltPayload = null } = {}) {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return false;
+    }
+    const payload = prebuiltPayload || (await this.buildUnifiedDropPayload(comment));
+    if (!payload) {
+      new Notice("Echo Focus Sender: no active note open");
+      return false;
+    }
+    if (typeof comment === "string" && comment.trim()) {
+      payload.comment = comment.trim().slice(0, 2000);
+    }
+    this.pushContextToBottle(null);
+
+    try {
+      const res = await requestUrl({
+        url: `${base}/v1/context/obsidian/drop`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify(payload),
+        throw: true,
+      });
+      const data = res && res.json ? res.json : {};
+      if (data.auto_nudged) {
+        const totalNudged = data.nudged_drops || data.soft_turn_threshold || 3;
+        this.showInfoNotice(`Dropped & woke Echo (${totalNudged} drops) ✓`);
+        if (this.settings && this.settings.autoPeekAccessory) {
+          const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+          if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.peekAccessory === "function") {
+            leaves[0].view.peekAccessory(12000);
+          }
+        }
+      } else {
+        const cnt = data.count ?? 1;
+        const thr = data.soft_turn_threshold ?? 3;
+        const linkNote =
+          Array.isArray(payload.resolved_links) && payload.resolved_links.length
+            ? ` · ${payload.resolved_links.length} link(s)`
+            : "";
+        this.showInfoNotice(`Dropped to Echo (${cnt}/${thr}${linkNote}) ✓`);
+      }
+      return true;
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      new Notice(`Echo drop failed: ${detail}`);
+      return false;
+    }
+  }
+
+  async openDropWithCommentModal() {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return;
+    }
+    const payload = await this.buildUnifiedDropPayload(null);
+    if (!payload) {
+      new Notice("Echo Focus Sender: no active note open");
+      return;
+    }
+    const modal = new EchoDropCommentModal(this.app, payload, async (commentText) => {
+      await this.dropContextToEcho({ comment: commentText, prebuiltPayload: payload });
+    });
+    modal.open();
+  }
+
+  async nudgeEcho() {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return;
+    }
+    try {
+      const res = await requestUrl({
+        url: `${base}/v1/context/obsidian/nudge`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({ device: this.getDeviceLabel() }),
+        throw: true,
+      });
+      const data = res && res.json ? res.json : {};
+      if (data.declined) {
+        this.showInfoNotice("👀 Nothing new in queue!");
+        return false;
+      }
+      const cnt = data.count ?? 1;
+      this.showInfoNotice(`Nudged Echo (${cnt} drop${cnt === 1 ? "" : "s"}) ✓`);
+      if (this.settings && this.settings.autoPeekAccessory) {
+        const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+        if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.peekAccessory === "function") {
+          leaves[0].view.peekAccessory(12000);
+        }
+      }
+      return true;
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      new Notice(`Echo nudge failed: ${detail}`);
+      return false;
     }
   }
 
@@ -2356,6 +2559,79 @@ class EchoFocusSenderPlugin extends Plugin {
       }
       return false;
     }
+  }
+}
+
+class EchoDropCommentModal extends Modal {
+  constructor(app, payload, onSubmit) {
+    super(app);
+    this.payload = payload;
+    this.onSubmit = onSubmit;
+    this._submitted = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: "Send to Echo" });
+
+    const meta = contentEl.createDiv();
+    meta.style.fontSize = "12px";
+    meta.style.opacity = "0.8";
+    meta.style.marginBottom = "8px";
+    const headPart = this.payload.heading ? ` → ${this.payload.heading}` : "";
+    const selPart = this.payload.selection ? ` · selection (${this.payload.selection.length} chars)` : " · full file";
+    const linksPart =
+      Array.isArray(this.payload.resolved_links) && this.payload.resolved_links.length
+        ? ` · ${this.payload.resolved_links.length} 1-hop link(s)`
+        : "";
+    meta.setText(`${this.payload.path}${headPart}${selPart}${linksPart}`);
+
+    const inputEl = contentEl.createEl("textarea", {
+      attr: {
+        rows: "3",
+        placeholder: "Optional comment for Echo (leave empty for plain context drop)…",
+      },
+    });
+    inputEl.style.width = "100%";
+    inputEl.style.marginBottom = "10px";
+    inputEl.style.boxSizing = "border-box";
+
+    const btnRow = contentEl.createDiv();
+    btnRow.style.display = "flex";
+    btnRow.style.justifyContent = "flex-end";
+    btnRow.style.gap = "8px";
+
+    const cancelBtn = btnRow.createEl("button", { text: "Cancel", attr: { type: "button" } });
+    cancelBtn.addEventListener("click", () => this.close());
+
+    const submitBtn = btnRow.createEl("button", {
+      text: "Drop to Echo",
+      cls: "mod-cta",
+      attr: { type: "button" },
+    });
+
+    const submit = async () => {
+      if (this._submitted) return;
+      this._submitted = true;
+      const val = (inputEl.value || "").trim();
+      this.close();
+      await this.onSubmit(val || null);
+    };
+
+    submitBtn.addEventListener("click", submit);
+    inputEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        submit();
+      }
+    });
+
+    window.setTimeout(() => inputEl.focus(), 20);
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 
