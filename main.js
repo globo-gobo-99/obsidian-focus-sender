@@ -2,6 +2,7 @@
 "use strict";
 
 const {
+  ItemView,
   MarkdownView,
   Notice,
   Platform,
@@ -10,6 +11,8 @@ const {
   Setting,
   requestUrl,
 } = require("obsidian");
+
+const VIEW_TYPE_ECHO_BOTTLE = "echo-bottle-view";
 
 const DEFAULT_SETTINGS = {
   endpointUrl: "http://127.0.0.1:8765",
@@ -40,6 +43,173 @@ function inferDeviceLabel() {
   return Platform.isMobile ? "Mobile" : "Desktop";
 }
 
+class EchoBottleView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.iframeEl = null;
+  }
+
+  getViewType() {
+    return VIEW_TYPE_ECHO_BOTTLE;
+  }
+
+  getDisplayText() {
+    return "Echo Bottle";
+  }
+
+  getIcon() {
+    return "sparkles";
+  }
+
+  buildIframeUrl() {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) return "";
+    return `${base}/jar?embed=1&bottle_side=right`;
+  }
+
+  reloadIframe() {
+    if (!this.iframeEl) return;
+    const url = this.buildIframeUrl();
+    if (!url) return;
+    const sep = url.includes("?") ? "&" : "?";
+    this.iframeEl.src = `${url}${sep}_r=${Date.now()}`;
+  }
+
+  postContext(payload) {
+    if (!this.iframeEl || !this.iframeEl.contentWindow || !payload) return;
+    try {
+      this.iframeEl.contentWindow.postMessage(payload, "*");
+    } catch (_) {
+      // ignore cross-origin / detached iframe errors
+    }
+  }
+
+  async triggerBoop() {
+    const base = this.plugin.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Bottle: configure Endpoint URL in settings");
+      return;
+    }
+    try {
+      await requestUrl({
+        url: `${base}/v1/input/pencil`,
+        method: "POST",
+        headers: this.plugin.getAuthHeaders(),
+        body: JSON.stringify({
+          action: "boop",
+          device: this.plugin.getDeviceLabel(),
+          pressure: 0.9,
+        }),
+        throw: false,
+      });
+    } catch (_) {
+      // fail open offline
+    }
+  }
+
+  async onOpen() {
+    const container = this.contentEl;
+    container.empty();
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    container.style.height = "100%";
+    container.style.padding = "0";
+    container.style.margin = "0";
+    container.style.overflow = "hidden";
+    container.style.background = "#0b1016";
+
+    const toolbar = container.createDiv({ cls: "echo-bottle-toolbar" });
+    toolbar.style.height = "28px";
+    toolbar.style.minHeight = "28px";
+    toolbar.style.display = "flex";
+    toolbar.style.alignItems = "center";
+    toolbar.style.justifyContent = "space-between";
+    toolbar.style.padding = "0 8px";
+    toolbar.style.gap = "6px";
+    toolbar.style.background = "#0f151e";
+    toolbar.style.borderBottom = "1px solid rgba(255, 255, 255, 0.08)";
+    toolbar.style.flexShrink = "0";
+
+    const titleEl = toolbar.createSpan({ text: "Echo Bottle" });
+    titleEl.style.fontSize = "11px";
+    titleEl.style.fontWeight = "600";
+    titleEl.style.color = "#cbd5e1";
+    titleEl.style.letterSpacing = "0.02em";
+    titleEl.style.whiteSpace = "nowrap";
+    titleEl.style.overflow = "hidden";
+    titleEl.style.textOverflow = "ellipsis";
+
+    const actions = toolbar.createDiv({ cls: "echo-bottle-actions" });
+    actions.style.display = "flex";
+    actions.style.alignItems = "center";
+    actions.style.gap = "4px";
+    actions.style.flexShrink = "0";
+
+    const makePill = (label, title, onClick) => {
+      const btn = actions.createEl("button", { text: label, attr: { type: "button", title } });
+      btn.style.height = "20px";
+      btn.style.padding = "0 7px";
+      btn.style.fontSize = "10px";
+      btn.style.lineHeight = "18px";
+      btn.style.borderRadius = "999px";
+      btn.style.border = "1px solid rgba(255, 255, 255, 0.16)";
+      btn.style.background = "rgba(255, 255, 255, 0.06)";
+      btn.style.color = "#e2e8f0";
+      btn.style.cursor = "pointer";
+      btn.style.boxShadow = "none";
+      btn.addEventListener("click", onClick);
+      return btn;
+    };
+
+    makePill("📍 Sync", "Push active note & selection to Echo", async () => {
+      this.plugin.pushContextToBottle(null);
+      await this.plugin.sendActiveFocus({ manual: true, requireSelection: false });
+    });
+
+    makePill("🩷 Boop", "Boop Echo in the Bottle", async () => {
+      await this.triggerBoop();
+    });
+
+    makePill("↻", "Reload Echo Bottle", () => {
+      this.reloadIframe();
+    });
+
+    const iframeUrl = this.buildIframeUrl();
+    if (!iframeUrl) {
+      const empty = container.createDiv({
+        text: "Set Endpoint URL in Echo Focus Sender settings, then tap ↻.",
+      });
+      empty.style.padding = "16px";
+      empty.style.fontSize = "12px";
+      empty.style.color = "#94a3b8";
+      this.iframeEl = null;
+      return;
+    }
+
+    const iframe = container.createEl("iframe", {
+      attr: {
+        src: iframeUrl,
+        allow: "autoplay",
+      },
+    });
+    iframe.style.border = "none";
+    iframe.style.width = "100%";
+    iframe.style.flex = "1";
+    iframe.style.minHeight = "0";
+    iframe.style.background = "#0b1016";
+    iframe.style.display = "block";
+    iframe.addEventListener("load", () => {
+      this.plugin.pushContextToBottle(null);
+    });
+    this.iframeEl = iframe;
+  }
+
+  async onClose() {
+    this.iframeEl = null;
+  }
+}
+
 class EchoFocusSenderPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
@@ -50,11 +220,21 @@ class EchoFocusSenderPlugin extends Plugin {
     this._navRetryTimer = null;
     this._activeNavNotice = null;
     this._activeNavCueId = null;
+    this._lastKnownFile = null;
+    this._bottlePushTimer = null;
+
+    this.registerView(VIEW_TYPE_ECHO_BOTTLE, (leaf) => new EchoBottleView(leaf, this));
+
+    this.addRibbonIcon("sparkles", "Open Echo Bottle", () => {
+      this.activateBottleView();
+    });
 
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         if (file) {
+          this._lastKnownFile = file;
           this.schedulePassiveSend(file);
+          this.pushContextToBottle(file);
         }
       })
     );
@@ -62,8 +242,27 @@ class EchoFocusSenderPlugin extends Plugin {
     this.registerEvent(
       this.app.workspace.on("active-leaf-change", () => {
         this.schedulePassiveSend(null);
+        this.pushContextToBottle(null);
       })
     );
+
+    this.registerEvent(
+      this.app.workspace.on("editor-change", () => {
+        this.scheduleBottleContextPush();
+      })
+    );
+
+    this.registerDomEvent(document, "selectionchange", () => {
+      this.scheduleBottleContextPush();
+    });
+
+    this.addCommand({
+      id: "open-echo-bottle",
+      name: "Open Echo Bottle (Sidebar)",
+      callback: async () => {
+        await this.activateBottleView();
+      },
+    });
 
     this.addCommand({
       id: "send-active-note",
@@ -90,8 +289,87 @@ class EchoFocusSenderPlugin extends Plugin {
       window.clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
+    if (this._bottlePushTimer !== null) {
+      window.clearTimeout(this._bottlePushTimer);
+      this._bottlePushTimer = null;
+    }
     this.clearActiveNavNotice(null);
     this.closeNavigationStream();
+  }
+
+  async activateBottleView() {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE)[0] || null;
+    if (!leaf) {
+      leaf = workspace.getRightLeaf(false);
+      if (!leaf) return;
+      await leaf.setViewState({ type: VIEW_TYPE_ECHO_BOTTLE, active: true });
+    }
+    workspace.revealLeaf(leaf);
+    this.pushContextToBottle(null);
+  }
+
+  scheduleBottleContextPush() {
+    if (this._bottlePushTimer !== null) return;
+    this._bottlePushTimer = window.setTimeout(() => {
+      this._bottlePushTimer = null;
+      this.pushContextToBottle(null);
+    }, 100);
+  }
+
+  buildBottleContextPayload(explicitFile = null) {
+    const activeFile = explicitFile || this.app.workspace.getActiveFile();
+    if (activeFile) {
+      this._lastKnownFile = activeFile;
+    }
+    const file = activeFile || this._lastKnownFile;
+    if (!file) return null;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    let cursorLine0 = 0;
+    let linePct = 0.5;
+
+    if (view && view.file && view.file.path === file.path && view.editor) {
+      const cursor = view.editor.getCursor();
+      if (cursor && typeof cursor.line === "number") {
+        cursorLine0 = cursor.line;
+        const totalLines = typeof view.editor.lineCount === "function" ? view.editor.lineCount() : 1;
+        const denom = Math.max(1, totalLines - 1);
+        linePct = Math.max(0, Math.min(1, cursor.line / denom));
+      }
+    }
+
+    const lowerPath = (file.path || "").toLowerCase();
+    const activeLeafType =
+      this.app.workspace.activeLeaf && this.app.workspace.activeLeaf.view
+        ? String(this.app.workspace.activeLeaf.view.getViewType() || "").toLowerCase()
+        : "";
+    const isExcalidraw =
+      lowerPath.endsWith(".excalidraw.md") ||
+      lowerPath.endsWith(".excalidraw") ||
+      activeLeafType.includes("excalidraw");
+
+    const heading = this.extractHeading(file, cursorLine0);
+    return {
+      type: "obsidian_context",
+      file: file.path,
+      heading: heading || null,
+      line_pct: Number(linePct.toFixed(3)),
+      is_excalidraw: isExcalidraw,
+      bottle_side: "right",
+    };
+  }
+
+  pushContextToBottle(explicitFile = null) {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+    if (!leaves || !leaves.length) return;
+    const payload = this.buildBottleContextPayload(explicitFile);
+    if (!payload) return;
+    for (const leaf of leaves) {
+      if (leaf && leaf.view && typeof leaf.view.postContext === "function") {
+        leaf.view.postContext(payload);
+      }
+    }
   }
 
   clearActiveNavNotice(targetCueId = null) {
