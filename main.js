@@ -1,0 +1,435 @@
+/* eslint-disable no-undef */
+"use strict";
+
+const {
+  MarkdownView,
+  Notice,
+  Platform,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  requestUrl,
+} = require("obsidian");
+
+const DEFAULT_SETTINGS = {
+  endpointUrl: "http://127.0.0.1:8765",
+  bearerToken: "",
+  deviceLabel: "",
+  passiveEnabled: true,
+  receiveNavigationEnabled: true,
+  autoJumpEnabled: false,
+};
+
+const PASSIVE_DEBOUNCE_MS = 1500;
+const PASSIVE_DEDUPE_MS = 10000;
+
+function inferDeviceLabel() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  if (Platform.isIosApp || /iPad|iPhone/i.test(ua)) {
+    if (/iPad/i.test(ua) || (Platform.isTablet && !/iPhone/i.test(ua))) {
+      return "iPad";
+    }
+    return "iPhone";
+  }
+  if (Platform.isAndroidApp) {
+    return Platform.isTablet ? "Android Tablet" : "Android";
+  }
+  if (Platform.isMacOS) return "Mac";
+  if (Platform.isWin) return "Windows";
+  if (Platform.isLinux) return "Linux";
+  return Platform.isMobile ? "Mobile" : "Desktop";
+}
+
+class EchoFocusSenderPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this._debounceTimer = null;
+    this._lastPassiveKey = "";
+    this._lastPassiveAt = 0;
+    this._navSource = null;
+    this._navRetryTimer = null;
+
+    this.registerEvent(
+      this.app.workspace.on("file-open", (file) => {
+        if (file) {
+          this.schedulePassiveSend(file);
+        }
+      })
+    );
+
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        this.schedulePassiveSend(null);
+      })
+    );
+
+    this.addCommand({
+      id: "send-active-note",
+      name: "Send active note to Echo",
+      callback: async () => {
+        await this.sendActiveFocus({ manual: true, requireSelection: false });
+      },
+    });
+
+    this.addCommand({
+      id: "send-selection",
+      name: "Send selection to Echo",
+      callback: async () => {
+        await this.sendActiveFocus({ manual: true, requireSelection: true });
+      },
+    });
+
+    this.addSettingTab(new EchoFocusSettingTab(this.app, this));
+    this.reconnectNavigationStream();
+  }
+
+  onunload() {
+    if (this._debounceTimer !== null) {
+      window.clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this.closeNavigationStream();
+  }
+
+  closeNavigationStream() {
+    if (this._navRetryTimer !== null) {
+      window.clearTimeout(this._navRetryTimer);
+      this._navRetryTimer = null;
+    }
+    if (this._navSource) {
+      try {
+        this._navSource.close();
+      } catch (_) {
+        // ignore close errors
+      }
+      this._navSource = null;
+    }
+  }
+
+  reconnectNavigationStream() {
+    this.closeNavigationStream();
+    if (!this.settings.receiveNavigationEnabled) return;
+    if (typeof EventSource === "undefined") return;
+    const base = this.getNormalizedBaseUrl();
+    if (!base) return;
+
+    const url = `${base}/v1/events?topics=navigate`;
+    try {
+      const es = new EventSource(url);
+      this._navSource = es;
+      es.addEventListener("navigate", (ev) => {
+        try {
+          const data = JSON.parse(ev.data || "{}");
+          this.handleNavigateCue(data);
+        } catch (_) {
+          // ignore malformed payload
+        }
+      });
+      es.onerror = () => {
+        // EventSource auto-retries; if closed, schedule a gentle reconnect
+        if (es.readyState === EventSource.CLOSED) {
+          this.closeNavigationStream();
+          this._navRetryTimer = window.setTimeout(() => {
+            this.reconnectNavigationStream();
+          }, 15000);
+        }
+      };
+    } catch (_) {
+      // fail open offline
+    }
+  }
+
+  handleNavigateCue(data) {
+    if (!data || !data.path) return;
+    const targetDevice = (data.device || "").trim().toLowerCase();
+    const myDevice = ((this.settings.deviceLabel || "").trim() || inferDeviceLabel()).toLowerCase();
+    if (targetDevice && targetDevice !== myDevice) return;
+
+    const linkTarget = data.target || data.path;
+    const label = data.message || (data.heading ? `${data.path} → ${data.heading}` : data.path);
+
+    if (this.settings.autoJumpEnabled || data.mode === "auto") {
+      this.app.workspace.openLinkText(linkTarget, "", false);
+      new Notice(`Echo jumped to ${label}`, 4000);
+      return;
+    }
+
+    // Polite 1-tap Notice toast (never yanks the page mid-typing)
+    const frag = document.createDocumentFragment();
+    const wrap = document.createElement("div");
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "6px";
+
+    const textEl = document.createElement("span");
+    textEl.textContent = `Echo points at: ${label}`;
+    wrap.appendChild(textEl);
+
+    const btn = document.createElement("button");
+    btn.textContent = "Jump →";
+    btn.style.alignSelf = "flex-start";
+    btn.style.cursor = "pointer";
+    wrap.appendChild(btn);
+    frag.appendChild(wrap);
+
+    const notice = new Notice(frag, 12000);
+    btn.addEventListener("click", () => {
+      this.app.workspace.openLinkText(linkTarget, "", false);
+      notice.hide();
+    });
+  }
+
+  async loadSettings() {
+    const saved = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved || {});
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  getNormalizedBaseUrl() {
+    return (this.settings.endpointUrl || "").trim().replace(/\/+$/, "");
+  }
+
+  getAuthHeaders() {
+    const headers = { "Content-Type": "application/json" };
+    const token = (this.settings.bearerToken || "").trim();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  getDeviceLabel() {
+    const custom = (this.settings.deviceLabel || "").trim();
+    return custom || inferDeviceLabel();
+  }
+
+  extractHeading(file, cursorLine0) {
+    const cache = this.app.metadataCache.getFileCache(file);
+    if (!cache || !Array.isArray(cache.headings) || !cache.headings.length) {
+      return null;
+    }
+    let matched = null;
+    for (const h of cache.headings) {
+      const startLine = h && h.position && h.position.start ? h.position.start.line : 0;
+      if (startLine <= cursorLine0) {
+        matched = h.heading;
+      } else {
+        break;
+      }
+    }
+    return matched || cache.headings[0].heading || null;
+  }
+
+  buildFocusPayload(explicitFile = null) {
+    const file = explicitFile || this.app.workspace.getActiveFile();
+    if (!file) return null;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    let line = null;
+    let cursorLine0 = 0;
+    let selectionPreview = null;
+
+    if (view && view.file && view.file.path === file.path && view.editor) {
+      const cursor = view.editor.getCursor();
+      if (cursor && typeof cursor.line === "number") {
+        cursorLine0 = cursor.line;
+        line = cursor.line + 1;
+      }
+      const rawSel = view.editor.getSelection() || "";
+      const trimmedSel = rawSel.trim();
+      if (trimmedSel) {
+        selectionPreview = trimmedSel.slice(0, 600);
+      }
+    }
+
+    const heading = this.extractHeading(file, cursorLine0);
+    return {
+      path: file.path,
+      heading: heading || null,
+      line,
+      selection_preview: selectionPreview,
+      device: this.getDeviceLabel(),
+      ts: new Date().toISOString(),
+    };
+  }
+
+  schedulePassiveSend(explicitFile = null) {
+    if (!this.settings.passiveEnabled) return;
+    if (this._debounceTimer !== null) {
+      window.clearTimeout(this._debounceTimer);
+    }
+    this._debounceTimer = window.setTimeout(() => {
+      this._debounceTimer = null;
+      this.sendActiveFocus({ manual: false, requireSelection: false, explicitFile });
+    }, PASSIVE_DEBOUNCE_MS);
+  }
+
+  async sendActiveFocus({ manual = false, requireSelection = false, explicitFile = null } = {}) {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      if (manual) new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return false;
+    }
+
+    const payload = this.buildFocusPayload(explicitFile);
+    if (!payload) {
+      if (manual) new Notice("Echo Focus Sender: no active note open");
+      return false;
+    }
+
+    if (requireSelection && !payload.selection_preview) {
+      new Notice("Echo Focus Sender: select some text first");
+      return false;
+    }
+
+    if (!manual) {
+      const passiveKey = `${payload.path}|${payload.heading || ""}`;
+      const now = Date.now();
+      if (passiveKey === this._lastPassiveKey && now - this._lastPassiveAt < PASSIVE_DEDUPE_MS) {
+        return false;
+      }
+      this._lastPassiveKey = passiveKey;
+      this._lastPassiveAt = now;
+    }
+
+    try {
+      await requestUrl({
+        url: `${base}/v1/context/obsidian/focus`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify(payload),
+        throw: true,
+      });
+      if (manual) {
+        const msg = requireSelection
+          ? `Sent selection from ${payload.path} to Echo`
+          : `Sent focus (${payload.path}) to Echo`;
+        new Notice(msg);
+      }
+      return true;
+    } catch (err) {
+      if (manual) {
+        const detail = err && err.message ? err.message : String(err);
+        new Notice(`Echo Focus Sender failed: ${detail}`);
+      }
+      return false;
+    }
+  }
+}
+
+class EchoFocusSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    containerEl.createEl("h2", { text: "Echo Focus Sender" });
+
+    new Setting(containerEl)
+      .setName("Endpoint URL")
+      .setDesc("Base URL of echo-api-d (Tailscale Serve HTTPS or local loopback)")
+      .addText((text) =>
+        text
+          .setPlaceholder("https://your-agent-host:8443")
+          .setValue(this.plugin.settings.endpointUrl)
+          .onChange(async (value) => {
+            this.plugin.settings.endpointUrl = value.trim();
+            await this.plugin.saveSettings();
+            this.plugin.reconnectNavigationStream();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Bearer token")
+      .setDesc("Optional scoped Bearer token for your echo-api-d instance")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("Optional Bearer token")
+          .setValue(this.plugin.settings.bearerToken)
+          .onChange(async (value) => {
+            this.plugin.settings.bearerToken = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Device label")
+      .setDesc(`Override device label sent with focus events (auto: ${inferDeviceLabel()})`)
+      .addText((text) =>
+        text
+          .setPlaceholder(inferDeviceLabel())
+          .setValue(this.plugin.settings.deviceLabel)
+          .onChange(async (value) => {
+            this.plugin.settings.deviceLabel = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Passive focus tracking")
+      .setDesc("Automatically send active note & heading to Echo ~1.5s after switching notes")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.passiveEnabled).onChange(async (value) => {
+          this.plugin.settings.passiveEnabled = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Receive Echo navigation cues")
+      .setDesc("Listen to /v1/events?topics=navigate so Echo can point you to a note or heading")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.receiveNavigationEnabled).onChange(async (value) => {
+          this.plugin.settings.receiveNavigationEnabled = value;
+          await this.plugin.saveSettings();
+          this.plugin.reconnectNavigationStream();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-jump on Echo navigation")
+      .setDesc("Jump immediately without showing a 1-tap Jump toast (off = polite toast)")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.autoJumpEnabled).onChange(async (value) => {
+          this.plugin.settings.autoJumpEnabled = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Test connection")
+      .setDesc("Ping GET /v1/health using Obsidian's CORS-free requestUrl")
+      .addButton((btn) =>
+        btn.setButtonText("Test /v1/health").onClick(async () => {
+          const base = this.plugin.getNormalizedBaseUrl();
+          if (!base) {
+            new Notice("Set Endpoint URL first");
+            return;
+          }
+          try {
+            const res = await requestUrl({
+              url: `${base}/v1/health`,
+              method: "GET",
+              headers: this.plugin.getAuthHeaders(),
+              throw: true,
+            });
+            const data = res.json || {};
+            new Notice(`Echo API OK (v${data.version || "?"}, seq ${data.event_seq ?? 0})`);
+          } catch (err) {
+            const detail = err && err.message ? err.message : String(err);
+            new Notice(`Health check failed: ${detail}`);
+          }
+        })
+      );
+  }
+}
+
+module.exports = EchoFocusSenderPlugin;
