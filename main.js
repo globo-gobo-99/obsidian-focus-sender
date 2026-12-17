@@ -78,6 +78,7 @@ class EchoBottleView extends ItemView {
     this._streamSource = null;
     this._streamRetryTimer = null;
     this._onWindowMessage = null;
+    this._isPaused = false;
   }
 
   getViewType() {
@@ -317,6 +318,22 @@ class EchoBottleView extends ItemView {
       this.iframeEl.contentWindow.postMessage(payload, "*");
     } catch (_) {
       // ignore cross-origin / detached iframe errors
+    }
+  }
+
+  setPaused(paused) {
+    const next = Boolean(paused);
+    if (this._isPaused === next) return;
+    this._isPaused = next;
+    const msg = { type: next ? "pause" : "resume" };
+    for (const frame of [this.iframeEl, this.accessoryIframeEl]) {
+      if (frame && frame.contentWindow) {
+        try {
+          frame.contentWindow.postMessage(msg, "*");
+        } catch (_) {
+          // ignore cross-origin / detached iframe errors
+        }
+      }
     }
   }
 
@@ -779,14 +796,6 @@ class EchoFocusSenderPlugin extends Plugin {
     });
 
     this.addCommand({
-      id: "echo-nudge-soft-turn",
-      name: "Echo: Nudge (Soft Turn)",
-      callback: async () => {
-        await this.nudgeEcho();
-      },
-    });
-
-    this.addCommand({
       id: "echo-walkie-talkie-ptt",
       name: "Echo: Walkie-Talkie PTT",
       callback: async () => {
@@ -815,14 +824,6 @@ class EchoFocusSenderPlugin extends Plugin {
       name: "Echo: Accessory → Moku",
       callback: async () => {
         await this.openAccessoryTarget("moku");
-      },
-    });
-
-    this.addCommand({
-      id: "echo-boop",
-      name: "Echo: Boop",
-      callback: async () => {
-        await this.triggerBoop();
       },
     });
 
@@ -921,6 +922,13 @@ class EchoFocusSenderPlugin extends Plugin {
       Boolean(this.settings && this.settings.hideSidebarFooter) &&
       this.isBottleVisibleInRightSidebar();
     document.body.classList.toggle("echo-hide-right-footer", shouldHide);
+    const leaves = this.app && this.app.workspace ? this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE) : [];
+    const bottleOpen = this.isBottleLeafOpen();
+    for (const leaf of leaves) {
+      if (leaf && leaf.view && typeof leaf.view.setPaused === "function") {
+        leaf.view.setPaused(!bottleOpen);
+      }
+    }
   }
 
   onunload() {
@@ -945,7 +953,19 @@ class EchoFocusSenderPlugin extends Plugin {
       if (!leaf) return;
       await leaf.setViewState({ type: VIEW_TYPE_ECHO_BOTTLE, active: true });
     }
+    if (
+      workspace.rightSplit &&
+      workspace.rightSplit.collapsed &&
+      typeof leaf.getRoot === "function" &&
+      leaf.getRoot() === workspace.rightSplit &&
+      typeof workspace.rightSplit.expand === "function"
+    ) {
+      workspace.rightSplit.expand();
+    }
     workspace.revealLeaf(leaf);
+    if (leaf.view && typeof leaf.view.setPaused === "function") {
+      leaf.view.setPaused(false);
+    }
     this.pushContextToBottle(null);
     this.syncSidebarFooterClass();
   }
@@ -954,6 +974,27 @@ class EchoFocusSenderPlugin extends Plugin {
     const { workspace } = this.app;
     const leaves = workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
     if (leaves && leaves.length && this.isBottleLeafOpen()) {
+      const rightSplit = workspace.rightSplit;
+      const inRightSplit =
+        Boolean(rightSplit && typeof rightSplit.collapse === "function") &&
+        leaves.every((leaf) => {
+          const el = leaf && leaf.view && leaf.view.containerEl;
+          const inRightRoot = typeof leaf.getRoot === "function" && leaf.getRoot() === rightSplit;
+          const inRightDrawer = Boolean(
+            el && el.closest && el.closest(".workspace-drawer.mod-right, .workspace-split.mod-right-split")
+          );
+          return inRightRoot || inRightDrawer;
+        });
+      if (inRightSplit) {
+        for (const leaf of leaves) {
+          if (leaf && leaf.view && typeof leaf.view.setPaused === "function") {
+            leaf.view.setPaused(true);
+          }
+        }
+        rightSplit.collapse();
+        this.syncSidebarFooterClass();
+        return;
+      }
       for (const leaf of leaves) {
         leaf.detach();
       }
@@ -1122,6 +1163,154 @@ class EchoFocusSenderPlugin extends Plugin {
     return resolved;
   }
 
+  extractExcalidrawSelection(file) {
+    try {
+      const targetPath = file && file.path ? file.path : "";
+      const leaves = [];
+      if (this.app && this.app.workspace) {
+        if (this.app.workspace.activeLeaf) leaves.push(this.app.workspace.activeLeaf);
+        if (typeof this.app.workspace.getLeavesOfType === "function") {
+          for (const lf of this.app.workspace.getLeavesOfType("excalidraw") || []) {
+            if (lf && !leaves.includes(lf)) leaves.push(lf);
+          }
+        }
+      }
+      let exView = null;
+      for (const lf of leaves) {
+        const v = lf && lf.view ? lf.view : null;
+        if (!v || typeof v.getViewType !== "function") continue;
+        if (String(v.getViewType() || "").toLowerCase() !== "excalidraw") continue;
+        if (!targetPath || (v.file && v.file.path === targetPath)) {
+          exView = v;
+          break;
+        }
+      }
+      if (!exView) return null;
+
+      const api =
+        (typeof exView.getExcalidrawAPI === "function" ? exView.getExcalidrawAPI() : null) ||
+        exView.excalidrawAPI ||
+        (exView.excalidrawRef && exView.excalidrawRef.current) ||
+        null;
+      let allEls = [];
+      let selectedEls = [];
+
+      if (api && typeof api.getSceneElements === "function") {
+        allEls = (api.getSceneElements() || []).filter((e) => e && !e.isDeleted);
+      } else if (typeof exView.getViewElements === "function") {
+        allEls = (exView.getViewElements() || []).filter((e) => e && !e.isDeleted);
+      }
+
+      if (api && typeof api.getAppState === "function") {
+        const appState = api.getAppState() || {};
+        const selMap = appState.selectedElementIds || {};
+        const selIds = new Set(Object.keys(selMap).filter((k) => Boolean(selMap[k])));
+        if (selIds.size > 0) {
+          selectedEls = allEls.filter((e) => selIds.has(e.id));
+        }
+      }
+      if (!selectedEls.length && typeof exView.getViewSelectedElements === "function") {
+        selectedEls = (exView.getViewSelectedElements() || []).filter((e) => e && !e.isDeleted);
+      }
+      if (!selectedEls.length && typeof window !== "undefined" && window.ExcalidrawAutomate) {
+        try {
+          const ea = window.ExcalidrawAutomate;
+          if (typeof ea.setView === "function") ea.setView(exView);
+          if (!allEls.length && typeof ea.getViewElements === "function") {
+            allEls = (ea.getViewElements() || []).filter((e) => e && !e.isDeleted);
+          }
+          if (typeof ea.getViewSelectedElements === "function") {
+            selectedEls = (ea.getViewSelectedElements() || []).filter((e) => e && !e.isDeleted);
+          }
+        } catch (_) {
+          // ignore EA fallback failures
+        }
+      }
+      if (!selectedEls.length) return null;
+
+      const byId = new Map();
+      for (const e of allEls) {
+        if (e && e.id) byId.set(e.id, e);
+      }
+
+      const resolveLabel = (el) => {
+        if (!el) return "";
+        if (el.type === "text" && el.text) {
+          return String(el.text).replace(/\s+/g, " ").trim().slice(0, 80);
+        }
+        if (Array.isArray(el.boundElements)) {
+          const parts = [];
+          for (const b of el.boundElements) {
+            if (b && b.type === "text" && b.id && byId.has(b.id)) {
+              const t = byId.get(b.id);
+              if (t && t.text) parts.push(String(t.text).replace(/\s+/g, " ").trim());
+            }
+          }
+          if (parts.length) return parts.join(" ").slice(0, 80);
+        }
+        if (el.containerId && byId.has(el.containerId)) {
+          return resolveLabel(byId.get(el.containerId));
+        }
+        return "";
+      };
+
+      const resolveRef = (el) => {
+        if (!el) return null;
+        if (el.customData && el.customData.echo_ref) return String(el.customData.echo_ref);
+        if (el.containerId && byId.has(el.containerId)) {
+          const parent = byId.get(el.containerId);
+          if (parent && parent.customData && parent.customData.echo_ref) {
+            return String(parent.customData.echo_ref);
+          }
+        }
+        return null;
+      };
+
+      // Deduplicate bound text elements whose container rectangle is also selected
+      const selectedIdSet = new Set(selectedEls.map((e) => e.id));
+      const deduped = selectedEls.filter(
+        (e) => !(e.type === "text" && e.containerId && selectedIdSet.has(e.containerId))
+      );
+
+      const items = [];
+      const linkChunks = [];
+      for (const el of deduped.slice(0, 16)) {
+        const lbl = resolveLabel(el);
+        const ref = resolveRef(el);
+        if (el.link) linkChunks.push(String(el.link));
+        if (el.text) linkChunks.push(String(el.text));
+        if (el.type === "arrow" || el.type === "line") {
+          const sId = el.startBinding && el.startBinding.elementId;
+          const eId = el.endBinding && el.endBinding.elementId;
+          const sEl = sId ? byId.get(sId) : null;
+          const eEl = eId ? byId.get(eId) : null;
+          const sName = (sEl && (resolveRef(sEl) || resolveLabel(sEl))) || "open";
+          const eName = (eEl && (resolveRef(eEl) || resolveLabel(eEl))) || "open";
+          items.push(`${el.type}(${sName} -> ${eName})`);
+        } else if (el.type === "image") {
+          const tag = el.link || el.fileId || el.id;
+          items.push(`image(${String(tag).slice(0, 60)})`);
+        } else if (el.type === "freedraw") {
+          items.push(
+            `freedraw(stroke=${el.strokeColor || "?"}, ${Math.round(el.x || 0)},${Math.round(el.y || 0)})`
+          );
+        } else {
+          let desc = lbl ? `"${lbl}"` : `${el.type}#${String(el.id || "").slice(0, 8)}`;
+          if (ref) desc += ` [ref: ${ref}]`;
+          items.push(desc);
+        }
+      }
+      if (!items.length) return null;
+      const suffix = deduped.length > 16 ? ` (+${deduped.length - 16} more)` : "";
+      return {
+        summary: `[Excalidraw Selection (${deduped.length})]: ${items.join(" ; ")}${suffix}`,
+        linkText: linkChunks.join("\n"),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
   async buildUnifiedDropPayload(comment = null) {
     const file = this.app.workspace.getActiveFile() || this._lastKnownFile;
     if (!file) return null;
@@ -1130,6 +1319,7 @@ class EchoFocusSenderPlugin extends Plugin {
     let line = null;
     let cursorLine0 = 0;
     let selection = null;
+    let excalidrawLinkText = "";
 
     if (view && view.file && view.file.path === file.path && view.editor) {
       const cursor = view.editor.getCursor();
@@ -1142,18 +1332,24 @@ class EchoFocusSenderPlugin extends Plugin {
       if (trimmedSel) {
         selection = trimmedSel.slice(0, 4000);
       }
+    } else {
+      const exSel = this.extractExcalidrawSelection(file);
+      if (exSel && exSel.summary) {
+        selection = exSel.summary.slice(0, 4000);
+        excalidrawLinkText = exSel.linkText || "";
+      }
     }
 
     const heading = this.extractHeading(file, cursorLine0);
     let resolvedLinks = [];
-    if (selection) {
+    if (selection && !excalidrawLinkText && view && view.editor) {
       resolvedLinks = this.resolveOneHopLinks(selection, file.path);
     } else {
-      let bodyText = "";
+      let bodyText = excalidrawLinkText ? `${excalidrawLinkText}\n` : "";
       try {
-        bodyText = await this.app.vault.cachedRead(file);
+        bodyText += await this.app.vault.cachedRead(file);
       } catch (_) {
-        bodyText = "";
+        // ignore read errors
       }
       resolvedLinks = this.resolveOneHopLinks(bodyText, file.path);
     }
@@ -1240,64 +1436,6 @@ class EchoFocusSenderPlugin extends Plugin {
       await this.dropContextToEcho({ comment: commentText, prebuiltPayload: payload });
     });
     modal.open();
-  }
-
-  async nudgeEcho() {
-    const base = this.getNormalizedBaseUrl();
-    if (!base) {
-      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
-      return;
-    }
-    try {
-      const res = await requestUrl({
-        url: `${base}/v1/context/obsidian/nudge`,
-        method: "POST",
-        headers: this.getAuthHeaders(),
-        body: JSON.stringify({ device: this.getDeviceLabel() }),
-        throw: true,
-      });
-      const data = res && res.json ? res.json : {};
-      if (data.declined) {
-        this.showInfoNotice("👀 Nothing new in queue!");
-        return false;
-      }
-      const cnt = data.count ?? 1;
-      this.showInfoNotice(`Nudged Echo (${cnt} drop${cnt === 1 ? "" : "s"}) ✓`);
-      if (this.settings && this.settings.autoPeekAccessory) {
-        const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
-        if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.peekAccessory === "function") {
-          leaves[0].view.peekAccessory(12000);
-        }
-      }
-      return true;
-    } catch (err) {
-      const detail = err && err.message ? err.message : String(err);
-      new Notice(`Echo nudge failed: ${detail}`);
-      return false;
-    }
-  }
-
-  async triggerBoop() {
-    const base = this.getNormalizedBaseUrl();
-    if (!base) {
-      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
-      return;
-    }
-    try {
-      await requestUrl({
-        url: `${base}/v1/input/pencil`,
-        method: "POST",
-        headers: this.getAuthHeaders(),
-        body: JSON.stringify({
-          action: "boop",
-          device: this.getDeviceLabel(),
-          pressure: 0.9,
-        }),
-        throw: false,
-      });
-    } catch (_) {
-      // fail open offline
-    }
   }
 
   pushContextToBottle(explicitFile = null) {
@@ -1568,6 +1706,11 @@ class EchoFocusSenderPlugin extends Plugin {
       const trimmedSel = rawSel.trim();
       if (trimmedSel) {
         selectionPreview = trimmedSel.slice(0, 600);
+      }
+    } else {
+      const exSel = this.extractExcalidrawSelection(file);
+      if (exSel && exSel.summary) {
+        selectionPreview = exSel.summary.slice(0, 600);
       }
     }
 
