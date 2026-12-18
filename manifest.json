@@ -1,9 +1,9 @@
 {
   "id": "obsidian-focus-sender",
   "name": "Echo Focus Sender",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "minAppVersion": "1.5.0",
-  "description": "Zero-audio-bloat pure-CRT Echo Bottle for Obsidian: 100% edge-to-edge libghostty stage, unified Send to Echo (<selection> + : comment, 3x auto-wake), Walkie-Talkie PTT parity, and remembered <accessory> drawer.",
+  "description": "Zero-audio-bloat pure-CRT Echo Bottle for Obsidian (/v2): 100% edge-to-edge libghostty stage, 2-phase Context Inbox drops + explicit Nudge, fenced Walkie-Talkie PTT, and remembered <accessory> drawer.",
   "author": "Echo & Johnny Cache",
   "authorUrl": "https://github.com/globo-gobo-99/obsidian-focus-sender",
   "isDesktopOnly": false

@@ -28,7 +28,7 @@ const DEFAULT_SETTINGS = {
   hideSidebarFooter: true,
 };
 
-const ALLOWED_ACCESSORY_TARGETS = new Set(["accessory", "moku", "gremlin", "shell"]);
+const ALLOWED_ACCESSORY_TARGETS = new Set(["accessory", "gremlin", "shell"]);
 
 function normalizeAccessoryTarget(value) {
   const normalized = String(value || "").trim().toLowerCase();
@@ -86,7 +86,7 @@ class EchoBottleView extends ItemView {
   }
 
   getDisplayText() {
-    return "Echo Bottle";
+    return "Echo Bottle v1.3.0";
   }
 
   getIcon() {
@@ -361,7 +361,7 @@ class EchoBottleView extends ItemView {
     const base = this.plugin.getNormalizedBaseUrl();
     if (!base) return;
 
-    const url = `${base}/v1/events?topics=inbound_msg`;
+    const url = `${base}/v2/events?topics=inbound_msg`;
     try {
       const es = new EventSource(url);
       this._streamSource = es;
@@ -425,11 +425,12 @@ class EchoBottleView extends ItemView {
     }
     try {
       await requestUrl({
-        url: `${base}/api/send`,
+        url: `${base}/v2/voice/send`,
         method: "POST",
         headers: this.plugin.getAuthHeaders(),
         body: JSON.stringify({
           text: outbound,
+          source: "obsidian",
           device: this.plugin.getDeviceLabel(),
         }),
         throw: true,
@@ -820,10 +821,18 @@ class EchoFocusSenderPlugin extends Plugin {
     });
 
     this.addCommand({
-      id: "echo-accessory-moku",
-      name: "Echo: Accessory → Moku",
+      id: "echo-nudge-context",
+      name: "Echo: Nudge Echo (Review Context Tray)",
       callback: async () => {
-        await this.openAccessoryTarget("moku");
+        await this.nudgeEchoContext();
+      },
+    });
+
+    this.addCommand({
+      id: "echo-accessory-gremlin",
+      name: "Echo: Accessory → Gremlin",
+      callback: async () => {
+        await this.openAccessoryTarget("gremlin");
       },
     });
 
@@ -1121,16 +1130,24 @@ class EchoFocusSenderPlugin extends Plugin {
     }
     try {
       const res = await requestUrl({
-        url: `${base}/v1/voice/ptt`,
+        url: `${base}/v2/voice/ptt`,
         method: "POST",
         headers: this.getAuthHeaders(),
         body: JSON.stringify({
           action: "toggle",
           source: "obsidian",
+          device: this.getDeviceLabel(),
         }),
-        throw: true,
+        throw: false,
       });
       const data = res && res.json ? res.json : {};
+      if (res.status === 409 || data.error === "mic_unarmed") {
+        new Notice("🎙️ Arm mic on iPad Voice Bridge / first");
+        return false;
+      }
+      if (res.status >= 400) {
+        throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+      }
       this.showInfoNotice(data.active ? "🎙️ Walkie-Talkie ON" : "🎙️ Walkie-Talkie OFF");
       return true;
     } catch (err) {
@@ -1356,11 +1373,13 @@ class EchoFocusSenderPlugin extends Plugin {
 
     const cleanComment = typeof comment === "string" ? comment.trim().slice(0, 2000) : "";
     const payload = {
+      source: "obsidian",
+      title: file.basename || file.name || file.path,
       path: file.path,
       heading: heading || null,
       line,
       resolved_links: resolvedLinks,
-      comment: cleanComment || null,
+      comment: cleanComment || "",
       device: this.getDeviceLabel(),
       ts: new Date().toISOString(),
     };
@@ -1370,7 +1389,45 @@ class EchoFocusSenderPlugin extends Plugin {
     return payload;
   }
 
-  async dropContextToEcho({ comment = null, prebuiltPayload = null } = {}) {
+  async nudgeEchoContext({ comment = null } = {}) {
+    const base = this.getNormalizedBaseUrl();
+    if (!base) {
+      new Notice("Echo Focus Sender: configure Endpoint URL in settings");
+      return false;
+    }
+    const cleanComment = typeof comment === "string" ? comment.trim().slice(0, 500) : null;
+    try {
+      const res = await requestUrl({
+        url: `${base}/v2/context/nudge`,
+        method: "POST",
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({
+          comment: cleanComment || null,
+          device: this.getDeviceLabel(),
+        }),
+        throw: true,
+      });
+      const data = res && res.json ? res.json : {};
+      if (data.declined) {
+        this.showInfoNotice(data.message || "Nothing new in Echo's context tray");
+      } else {
+        this.showInfoNotice(`Nudged Echo (${data.count ?? 0} tray item(s)) ⚡`);
+        if (this.settings && this.settings.autoPeekAccessory) {
+          const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
+          if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.peekAccessory === "function") {
+            leaves[0].view.peekAccessory(12000);
+          }
+        }
+      }
+      return true;
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      new Notice(`Echo nudge failed: ${detail}`);
+      return false;
+    }
+  }
+
+  async dropContextToEcho({ comment = null, prebuiltPayload = null, nudge = false } = {}) {
     const base = this.getNormalizedBaseUrl();
     if (!base) {
       new Notice("Echo Focus Sender: configure Endpoint URL in settings");
@@ -1381,6 +1438,7 @@ class EchoFocusSenderPlugin extends Plugin {
       new Notice("Echo Focus Sender: no active note open");
       return false;
     }
+    payload.source = payload.source || "obsidian";
     if (typeof comment === "string" && comment.trim()) {
       payload.comment = comment.trim().slice(0, 2000);
     }
@@ -1388,30 +1446,23 @@ class EchoFocusSenderPlugin extends Plugin {
 
     try {
       const res = await requestUrl({
-        url: `${base}/v1/context/obsidian/drop`,
+        url: `${base}/v2/context/inbox`,
         method: "POST",
         headers: this.getAuthHeaders(),
         body: JSON.stringify(payload),
         throw: true,
       });
       const data = res && res.json ? res.json : {};
-      if (data.auto_nudged) {
-        const totalNudged = data.nudged_drops || data.soft_turn_threshold || 3;
-        this.showInfoNotice(`Dropped & woke Echo (${totalNudged} drops) ✓`);
-        if (this.settings && this.settings.autoPeekAccessory) {
-          const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ECHO_BOTTLE);
-          if (leaves && leaves.length && leaves[0].view && typeof leaves[0].view.peekAccessory === "function") {
-            leaves[0].view.peekAccessory(12000);
-          }
-        }
+      const counts = data.counts && typeof data.counts === "object" ? data.counts : {};
+      const cnt = counts.total ?? 1;
+      const linkNote =
+        Array.isArray(payload.resolved_links) && payload.resolved_links.length
+          ? ` · ${payload.resolved_links.length} link(s)`
+          : "";
+      if (nudge) {
+        await this.nudgeEchoContext({ comment });
       } else {
-        const cnt = data.count ?? 1;
-        const thr = data.soft_turn_threshold ?? 3;
-        const linkNote =
-          Array.isArray(payload.resolved_links) && payload.resolved_links.length
-            ? ` · ${payload.resolved_links.length} link(s)`
-            : "";
-        this.showInfoNotice(`Dropped to Echo (${cnt}/${thr}${linkNote}) ✓`);
+        this.showInfoNotice(`Dropped to Echo tray (${cnt} pending${linkNote}) ✓`);
       }
       return true;
     } catch (err) {
@@ -1432,8 +1483,8 @@ class EchoFocusSenderPlugin extends Plugin {
       new Notice("Echo Focus Sender: no active note open");
       return;
     }
-    const modal = new EchoDropCommentModal(this.app, payload, async (commentText) => {
-      await this.dropContextToEcho({ comment: commentText, prebuiltPayload: payload });
+    const modal = new EchoDropCommentModal(this.app, payload, async (commentText, shouldNudge = false) => {
+      await this.dropContextToEcho({ comment: commentText, prebuiltPayload: payload, nudge: shouldNudge });
     });
     modal.open();
   }
@@ -1479,7 +1530,7 @@ class EchoFocusSenderPlugin extends Plugin {
     if (!base) return;
     try {
       await requestUrl({
-        url: `${base}/v1/stage/ack`,
+        url: `${base}/v2/stage/ack`,
         method: "POST",
         headers: this.getAuthHeaders(),
         body: JSON.stringify({
@@ -1516,7 +1567,7 @@ class EchoFocusSenderPlugin extends Plugin {
     const base = this.getNormalizedBaseUrl();
     if (!base) return;
 
-    const url = `${base}/v1/events?topics=navigate`;
+    const url = `${base}/v2/events?topics=navigate`;
     try {
       const es = new EventSource(url);
       this._navSource = es;
@@ -1766,7 +1817,7 @@ class EchoFocusSenderPlugin extends Plugin {
 
     try {
       await requestUrl({
-        url: `${base}/v1/context/obsidian/focus`,
+        url: `${base}/v2/context/focus`,
         method: "POST",
         headers: this.getAuthHeaders(),
         body: JSON.stringify(payload),
@@ -1800,7 +1851,7 @@ class EchoDropCommentModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl("h3", { text: "Send to Echo" });
+    contentEl.createEl("h3", { text: "Send to Echo · v1.3.0" });
 
     const meta = contentEl.createDiv();
     meta.style.fontSize = "12px";
@@ -1835,25 +1886,31 @@ class EchoDropCommentModal extends Modal {
     const cancelBtn = btnRow.createEl("button", { text: "Cancel", attr: { type: "button" } });
     cancelBtn.addEventListener("click", () => this.close());
 
+    const nudgeBtn = btnRow.createEl("button", {
+      text: "Drop & Nudge ⚡",
+      attr: { type: "button", title: "Stage in Context Inbox and immediately summon Echo" },
+    });
+
     const submitBtn = btnRow.createEl("button", {
-      text: "Send to Echo",
+      text: "Drop to Tray",
       cls: "mod-cta",
       attr: { type: "button" },
     });
 
-    const submit = async () => {
+    const submit = async (shouldNudge = false) => {
       if (this._submitted) return;
       this._submitted = true;
       const val = (inputEl.value || "").trim();
       this.close();
-      await this.onSubmit(val || null);
+      await this.onSubmit(val || null, shouldNudge);
     };
 
-    submitBtn.addEventListener("click", submit);
+    nudgeBtn.addEventListener("click", () => submit(true));
+    submitBtn.addEventListener("click", () => submit(false));
     inputEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
-        submit();
+        submit(Boolean(ev.metaKey || ev.ctrlKey));
       }
     });
 
@@ -1875,7 +1932,7 @@ class EchoFocusSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Echo Focus Sender" });
+    containerEl.createEl("h2", { text: "Echo Focus Sender · v1.3.0 (echo-d /v2)" });
 
     new Setting(containerEl)
       .setName("Endpoint URL")
@@ -1931,7 +1988,7 @@ class EchoFocusSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Receive Echo navigation cues")
-      .setDesc("Listen to /v1/events?topics=navigate so Echo can point you to a note or heading")
+      .setDesc("Listen to /v2/events?topics=navigate so Echo can point you to a note or heading")
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.receiveNavigationEnabled).onChange(async (value) => {
           this.plugin.settings.receiveNavigationEnabled = value;
@@ -1974,9 +2031,9 @@ class EchoFocusSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Test connection")
-      .setDesc("Ping GET /v1/health using Obsidian's CORS-free requestUrl")
+      .setDesc("Ping GET /v2/health using Obsidian's CORS-free requestUrl")
       .addButton((btn) =>
-        btn.setButtonText("Test /v1/health").onClick(async () => {
+        btn.setButtonText("Test /v2/health").onClick(async () => {
           const base = this.plugin.getNormalizedBaseUrl();
           if (!base) {
             new Notice("Set Endpoint URL first");
@@ -1984,7 +2041,7 @@ class EchoFocusSettingTab extends PluginSettingTab {
           }
           try {
             const res = await requestUrl({
-              url: `${base}/v1/health`,
+              url: `${base}/v2/health`,
               method: "GET",
               headers: this.plugin.getAuthHeaders(),
               throw: true,
